@@ -1,0 +1,1657 @@
+# frozen_string_literal: true
+
+require "fiddle"
+require "fiddle/import"
+require_relative "polydet/version"
+
+# Ruby 3.0.2 Fiddle binding for the PolyDet deterministic shared-memory arena and
+# causal trace runtime (`include/polydet.h`).
+module PolyDet
+  MAGIC = 0x50444554
+  TRACE_MAGIC = 0x50445452
+  ABI_VERSION = 1
+  MAX_DIMS = 4
+  TAG_LEN = 32
+  MAX_ACTORS = 64
+  MAX_SLOTS = 4096
+  MIN_RING_CAP = 64
+
+  # C `pd_status_t` status codes.
+  module Status
+    OK = 0
+    ERR_INVALID = -1
+    ERR_NOMEM = -2
+    ERR_NOENT = -3
+    ERR_EXISTS = -4
+    ERR_BUSY = -5
+    ERR_EMPTY = -6
+    ERR_CORRUPT = -7
+    ERR_CAUSAL = -8
+    ERR_STALE_GEN = -9
+    ERR_IO = -10
+    ERR_OVERFLOW = -11
+  end
+
+  # C `pd_dtype_t` element types.
+  module DType
+    BYTES = 0
+    UINT8 = 1
+    INT32 = 2
+    INT64 = 3
+    FLOAT32 = 4
+    FLOAT64 = 5
+
+    SYMBOL_MAP = {
+      bytes: BYTES,
+      uint8: UINT8,
+      int32: INT32,
+      int64: INT64,
+      float32: FLOAT32,
+      float64: FLOAT64
+    }.freeze
+
+    NAME_MAP = SYMBOL_MAP.invert.freeze
+
+    BYTE_SIZES = {
+      BYTES => 1,
+      UINT8 => 1,
+      INT32 => 4,
+      INT64 => 8,
+      FLOAT32 => 4,
+      FLOAT64 => 8
+    }.freeze
+
+    # Resolves a DType constant or symbol to its C enum integer.
+    def self.resolve(dtype)
+      return SYMBOL_MAP.fetch(dtype) if dtype.is_a?(Symbol) && SYMBOL_MAP.key?(dtype)
+
+      val = Integer(dtype)
+      raise ArgumentError, "unknown dtype: #{dtype.inspect}" unless BYTE_SIZES.key?(val)
+
+      val
+    end
+
+    # Returns the element byte width for a resolved or symbolic dtype.
+    def self.byte_size(dtype)
+      BYTE_SIZES.fetch(resolve(dtype))
+    end
+
+    # Returns the symbolic name for a dtype integer, or nil if unknown.
+    def self.name_of(dtype)
+      NAME_MAP[dtype]
+    end
+  end
+
+  # C `pd_runtime_t` identifiers.
+  module Runtime
+    C = 1
+    PYTHON = 2
+    RUBY = 3
+    GO = 4
+    R = 5
+
+    SYMBOL_MAP = {
+      c: C,
+      python: PYTHON,
+      ruby: RUBY,
+      go: GO,
+      r: R
+    }.freeze
+
+    NAME_MAP = SYMBOL_MAP.invert.freeze
+
+    # Resolves a Runtime constant or symbol to its C enum integer.
+    def self.resolve(runtime)
+      return SYMBOL_MAP.fetch(runtime) if runtime.is_a?(Symbol) && SYMBOL_MAP.key?(runtime)
+
+      val = Integer(runtime)
+      raise ArgumentError, "unknown runtime: #{runtime.inspect}" unless NAME_MAP.key?(val)
+
+      val
+    end
+
+    # Returns the symbolic name for a runtime integer, or nil if unknown.
+    def self.name_of(runtime)
+      NAME_MAP[runtime]
+    end
+  end
+
+  # C `pd_op_t` event operation codes.
+  module Op
+    ARENA_INIT = 1
+    BUF_ALLOC = 2
+    BUF_PUBLISH = 3
+    BUF_CONSUME = 4
+    BUF_RELEASE = 5
+    CUSTOM = 6
+    CHECKPOINT = 7
+
+    SYMBOL_MAP = {
+      arena_init: ARENA_INIT,
+      buf_alloc: BUF_ALLOC,
+      buf_publish: BUF_PUBLISH,
+      buf_consume: BUF_CONSUME,
+      buf_release: BUF_RELEASE,
+      custom: CUSTOM,
+      checkpoint: CHECKPOINT
+    }.freeze
+
+    NAME_MAP = SYMBOL_MAP.invert.freeze
+
+    # Resolves an Op constant or symbol to its C enum integer.
+    def self.resolve(op)
+      return SYMBOL_MAP.fetch(op) if op.is_a?(Symbol) && SYMBOL_MAP.key?(op)
+
+      val = Integer(op)
+      raise ArgumentError, "unknown op: #{op.inspect}" unless NAME_MAP.key?(val)
+
+      val
+    end
+
+    # Returns the symbolic name for an op integer, or nil if unknown.
+    def self.name_of(op)
+      NAME_MAP[op]
+    end
+  end
+
+  # C `pd_slot_state_t` slot lifecycle states.
+  module SlotState
+    FREE = 0
+    ALLOCATED = 1
+    PUBLISHED = 2
+
+    NAME_MAP = {
+      FREE => :free,
+      ALLOCATED => :allocated,
+      PUBLISHED => :published
+    }.freeze
+
+    # Returns the symbolic name for a slot state integer, or nil if unknown.
+    def self.name_of(state)
+      NAME_MAP[state]
+    end
+  end
+
+  # Mirror C macro/enum names on PolyDet for direct cross-language reference.
+  PD_MAGIC = MAGIC
+  PD_TRACE_MAGIC = TRACE_MAGIC
+  PD_ABI_VERSION = ABI_VERSION
+  PD_MAX_DIMS = MAX_DIMS
+  PD_TAG_LEN = TAG_LEN
+  PD_MAX_ACTORS = MAX_ACTORS
+  PD_MAX_SLOTS = MAX_SLOTS
+  PD_MIN_RING_CAP = MIN_RING_CAP
+
+  PD_OK = Status::OK
+  PD_ERR_INVALID = Status::ERR_INVALID
+  PD_ERR_NOMEM = Status::ERR_NOMEM
+  PD_ERR_NOENT = Status::ERR_NOENT
+  PD_ERR_EXISTS = Status::ERR_EXISTS
+  PD_ERR_BUSY = Status::ERR_BUSY
+  PD_ERR_EMPTY = Status::ERR_EMPTY
+  PD_ERR_CORRUPT = Status::ERR_CORRUPT
+  PD_ERR_CAUSAL = Status::ERR_CAUSAL
+  PD_ERR_STALE_GEN = Status::ERR_STALE_GEN
+  PD_ERR_IO = Status::ERR_IO
+  PD_ERR_OVERFLOW = Status::ERR_OVERFLOW
+
+  PD_DTYPE_BYTES = DType::BYTES
+  PD_DTYPE_UINT8 = DType::UINT8
+  PD_DTYPE_INT32 = DType::INT32
+  PD_DTYPE_INT64 = DType::INT64
+  PD_DTYPE_FLOAT32 = DType::FLOAT32
+  PD_DTYPE_FLOAT64 = DType::FLOAT64
+
+  PD_RUNTIME_C = Runtime::C
+  PD_RUNTIME_PYTHON = Runtime::PYTHON
+  PD_RUNTIME_RUBY = Runtime::RUBY
+  PD_RUNTIME_GO = Runtime::GO
+  PD_RUNTIME_R = Runtime::R
+
+  PD_OP_ARENA_INIT = Op::ARENA_INIT
+  PD_OP_BUF_ALLOC = Op::BUF_ALLOC
+  PD_OP_BUF_PUBLISH = Op::BUF_PUBLISH
+  PD_OP_BUF_CONSUME = Op::BUF_CONSUME
+  PD_OP_BUF_RELEASE = Op::BUF_RELEASE
+  PD_OP_CUSTOM = Op::CUSTOM
+  PD_OP_CHECKPOINT = Op::CHECKPOINT
+
+  PD_SLOT_FREE = SlotState::FREE
+  PD_SLOT_ALLOCATED = SlotState::ALLOCATED
+  PD_SLOT_PUBLISHED = SlotState::PUBLISHED
+
+  # Base exception for all PolyDet native or lifecycle errors.
+  class Error < StandardError
+    attr_reader :status, :report
+
+    alias code status
+
+    def initialize(message = nil, status = nil, report: nil)
+      @status = status
+      @report = report
+      super(message)
+    end
+  end
+
+  class InvalidError < Error; end
+  class NoMemError < Error; end
+  class NotFoundError < Error; end
+  class ExistsError < Error; end
+  class BusyError < Error; end
+  class EmptyError < Error; end
+  class CorruptDataError < Error; end
+  class CausalError < Error; end
+  class StaleGenerationError < Error; end
+  class IoError < Error; end
+  class OverflowError < Error; end
+
+  STATUS_EXCEPTION_MAP = {
+    Status::ERR_INVALID => InvalidError,
+    Status::ERR_NOMEM => NoMemError,
+    Status::ERR_NOENT => NotFoundError,
+    Status::ERR_EXISTS => ExistsError,
+    Status::ERR_BUSY => BusyError,
+    Status::ERR_EMPTY => EmptyError,
+    Status::ERR_CORRUPT => CorruptDataError,
+    Status::ERR_CAUSAL => CausalError,
+    Status::ERR_STALE_GEN => StaleGenerationError,
+    Status::ERR_IO => IoError,
+    Status::ERR_OVERFLOW => OverflowError
+  }.freeze
+
+  # Low-level Fiddle bindings matching `include/polydet.h` byte-for-byte.
+  module Native
+    extend Fiddle::Importer
+
+    UINT32_MAX = (1 << 32) - 1
+    UINT64_MAX = (1 << 64) - 1
+    DEFAULT_LIB_PATH = File.expand_path("../../build/libpolydet.so", __dir__).freeze
+
+    @load_mutex = Mutex.new
+    @loaded = false
+    @loaded_path = nil
+
+    # 112 bytes: matches `pd_buf_desc_t` in include/polydet.h
+    BufDescStruct = struct([
+      "uint32_t slot_id",
+      "uint32_t generation",
+      "uint32_t state",
+      "uint32_t refcount",
+      "uint32_t dtype",
+      "uint32_t ndim",
+      "uint32_t owner_actor_id",
+      "uint32_t crc32c",
+      "uint64_t offset",
+      "uint64_t size",
+      "int64_t shape[4]",
+      "int64_t strides[4]"
+    ])
+
+    # 128 bytes: matches `pd_event_t` in include/polydet.h
+    EventStruct = struct([
+      "uint64_t seq",
+      "uint64_t lamport_ts",
+      "uint64_t prev_causal_seq",
+      "uint64_t meta[2]",
+      "uint32_t actor_id",
+      "uint32_t runtime",
+      "uint32_t op",
+      "uint32_t slot_id",
+      "uint32_t generation",
+      "uint32_t payload_crc32c",
+      "uint64_t payload_bytes",
+      "char tag[32]",
+      "uint64_t state_hash",
+      "uint8_t reserved[16]"
+    ])
+
+    # 80 bytes: matches `pd_arena_stats_t` in include/polydet.h
+    StatsStruct = struct([
+      "uint64_t arena_bytes",
+      "uint64_t data_capacity",
+      "uint64_t data_used",
+      "uint64_t free_bytes",
+      "uint32_t total_slots",
+      "uint32_t active_slots",
+      "uint32_t ring_capacity",
+      "uint32_t reserved",
+      "uint64_t total_events",
+      "uint64_t current_lamport_ts",
+      "uint64_t seed",
+      "uint64_t state_hash"
+    ])
+
+    # 168 bytes: matches `pd_verify_report_t` in include/polydet.h
+    VerifyReportStruct = struct([
+      "uint64_t event_count",
+      "uint64_t causal_edges_checked",
+      "uint64_t buffers_checked",
+      "uint64_t final_state_hash",
+      "int32_t status",
+      "uint32_t first_bad_index",
+      "char message[128]"
+    ])
+
+    class << self
+      attr_reader :loaded_path
+
+      def loaded?
+        @loaded
+      end
+
+      def candidate_library_path
+        env_path = ENV["POLYDET_LIB"]
+        return env_path if env_path && !env_path.empty?
+
+        DEFAULT_LIB_PATH
+      end
+
+      def ensure_loaded!
+        return @loaded_path if @loaded
+
+        load!
+      end
+
+      def load!(explicit_path = nil)
+        @load_mutex.synchronize do
+          return @loaded_path if @loaded && explicit_path.nil?
+
+          path = explicit_path || candidate_library_path
+          if explicit_path.nil? && (ENV["POLYDET_LIB"].nil? || ENV["POLYDET_LIB"].empty?) && !File.exist?(path)
+            raise PolyDet::Error, "PolyDet shared library not found; searched ENV['POLYDET_LIB'] and #{DEFAULT_LIB_PATH}"
+          end
+
+          begin
+            dlload(path)
+          rescue Fiddle::DLError => e
+            raise PolyDet::Error, "Failed to load PolyDet shared library '#{path}': #{e.message}"
+          end
+
+          bind_externs!
+          @loaded = true
+          @loaded_path = path
+        end
+      end
+
+      def bind_externs!
+        # Lifecycle
+        extern "pd_arena_t* pd_arena_create(const char* name, uint64_t arena_bytes, uint32_t ring_capacity, uint64_t seed, int32_t* out_err)"
+        extern "pd_arena_t* pd_arena_open(const char* name, int32_t* out_err)"
+        extern "void pd_arena_close(pd_arena_t* arena)"
+        extern "int32_t pd_arena_unlink(const char* name)"
+        extern "int32_t pd_arena_register_actor(pd_arena_t* arena, uint32_t actor_id, uint32_t runtime)"
+        extern "int32_t pd_arena_stats(pd_arena_t* arena, pd_arena_stats_t* out_stats)"
+        extern "int32_t pd_arena_verify_heap(pd_arena_t* arena)"
+
+        # Zero-copy buffer management
+        extern "int32_t pd_buf_alloc(pd_arena_t* arena, uint32_t actor_id, uint32_t runtime, uint64_t size, uint32_t dtype, uint32_t ndim, const int64_t* shape, const int64_t* strides, uint32_t* out_slot_id, uint32_t* out_generation)"
+        extern "void* pd_buf_data_ptr(pd_arena_t* arena, uint32_t slot_id, uint32_t expected_gen, uint64_t* out_size)"
+        extern "int32_t pd_buf_info(pd_arena_t* arena, uint32_t slot_id, pd_buf_desc_t* out_desc)"
+        extern "int32_t pd_buf_acquire(pd_arena_t* arena, uint32_t slot_id, uint32_t expected_gen)"
+        extern "int32_t pd_buf_release(pd_arena_t* arena, uint32_t actor_id, uint32_t runtime, uint32_t slot_id, uint32_t expected_gen, uint64_t prev_causal_seq, uint64_t* out_seq)"
+
+        # Causal messaging & deterministic event log
+        extern "int32_t pd_publish(pd_arena_t* arena, uint32_t actor_id, uint32_t runtime, uint32_t slot_id, uint32_t expected_gen, uint64_t prev_causal_seq, const char* tag, const uint64_t meta[2], uint64_t* out_seq, uint64_t* out_lamport_ts)"
+        extern "int32_t pd_consume_next(pd_arena_t* arena, uint32_t actor_id, uint32_t runtime, uint64_t* cursor_seq, pd_event_t* out_event)"
+        extern "int32_t pd_verify_buf_crc(pd_arena_t* arena, uint32_t slot_id, uint32_t expected_gen, uint32_t expected_crc)"
+        extern "int32_t pd_log_event(pd_arena_t* arena, uint32_t actor_id, uint32_t runtime, uint32_t op, uint32_t slot_id, uint32_t expected_gen, uint64_t prev_causal_seq, const char* tag, const uint64_t meta[2], uint64_t* out_seq, uint64_t* out_lamport_ts)"
+        extern "uint64_t pd_event_count(pd_arena_t* arena)"
+        extern "int32_t pd_read_event(pd_arena_t* arena, uint64_t seq, pd_event_t* out_event)"
+
+        # Trace export, deterministic replay, and utilities
+        extern "int32_t pd_trace_export(pd_arena_t* arena, const char* path)"
+        extern "int32_t pd_trace_verify_arena(pd_arena_t* arena, pd_verify_report_t* out_report)"
+        extern "int32_t pd_trace_verify_file(const char* path, pd_verify_report_t* out_report)"
+        extern "int32_t pd_trace_replay_file(const char* path, uint64_t* out_replayed_events, uint64_t* out_final_state_hash, pd_verify_report_t* out_report)"
+        extern "uint32_t pd_crc32c(const void* data, uint64_t len)"
+        extern "uint64_t pd_prng_next(uint64_t* state)"
+        extern "const char* pd_strerror(int32_t err)"
+      end
+
+      def strerror(status)
+        ensure_loaded!
+        ptr = pd_strerror(Integer(status))
+        return "status #{status}" if ptr.nil? || ptr.null?
+
+        ptr.to_s
+      end
+
+      def check_status!(status, context = nil, report: nil)
+        return status if status == Status::OK
+
+        klass = STATUS_EXCEPTION_MAP.fetch(status, Error)
+        detail = report && !report.message.empty? ? report.message : strerror(status)
+        msg = context ? "#{context}: #{detail} (status=#{status})" : "#{detail} (status=#{status})"
+        raise klass.new(msg, status, report: report)
+      end
+
+      def validate_u32!(value, name)
+        v = Integer(value)
+        raise ArgumentError, "#{name} out of uint32 range: #{v}" if v < 0 || v > UINT32_MAX
+
+        v
+      end
+
+      def validate_u64!(value, name)
+        v = Integer(value)
+        raise ArgumentError, "#{name} out of uint64 range: #{v}" if v < 0 || v > UINT64_MAX
+
+        v
+      end
+
+      def validate_c_string!(value, name, allow_nil: false)
+        return nil if allow_nil && value.nil?
+
+        str = value.is_a?(Symbol) ? value.to_s : String(value)
+        raise ArgumentError, "#{name} must not contain NUL bytes" if str.include?("\0")
+
+        str
+      end
+
+      def extract_causal_seq(value)
+        return 0 if value.nil?
+        return validate_u64!(value.seq, :prev_causal_seq) if value.respond_to?(:seq)
+
+        validate_u64!(value, :prev_causal_seq)
+      end
+
+      def decode_c_string(ptr, offset, max_len)
+        raw = ptr[offset, max_len].unpack1("Z#{max_len}")
+        utf8 = raw.dup
+        utf8.force_encoding(Encoding::UTF_8)
+        utf8.valid_encoding? ? utf8 : raw
+      end
+
+      def with_i32_out
+        Fiddle::Pointer.malloc(4, Fiddle::RUBY_FREE) do |ptr|
+          yield ptr
+          ptr[0, 4].unpack1("l<")
+        end
+      end
+
+      def with_u64_out
+        Fiddle::Pointer.malloc(8, Fiddle::RUBY_FREE) do |ptr|
+          yield ptr
+          ptr[0, 8].unpack1("Q<")
+        end
+      end
+
+      def with_two_u32_out
+        Fiddle::Pointer.malloc(8, Fiddle::RUBY_FREE) do |ptr|
+          yield ptr, ptr + 4
+          ptr[0, 8].unpack("L<2")
+        end
+      end
+
+      def with_two_u64_out
+        Fiddle::Pointer.malloc(16, Fiddle::RUBY_FREE) do |ptr|
+          yield ptr, ptr + 8
+          ptr[0, 16].unpack("Q<2")
+        end
+      end
+
+      def with_optional_meta(meta)
+        return yield(nil) if meta.nil?
+
+        unless meta.is_a?(Array) && meta.length == 2
+          raise ArgumentError, "meta must be a 2-element Array of integers or nil"
+        end
+
+        m0 = validate_u64!(meta[0], "meta[0]")
+        m1 = validate_u64!(meta[1], "meta[1]")
+        Fiddle::Pointer.malloc(16, Fiddle::RUBY_FREE) do |ptr|
+          ptr[0, 16] = [m0, m1].pack("Q<2")
+          yield ptr
+        end
+      end
+
+      def with_optional_i64_array(values)
+        return yield(nil) if values.nil? || values.empty?
+
+        packed = values.map { |v| Integer(v) }.pack("q<*")
+        Fiddle::Pointer.malloc(packed.bytesize, Fiddle::RUBY_FREE) do |ptr|
+          ptr[0, packed.bytesize] = packed
+          yield ptr
+        end
+      end
+    end
+  end
+
+  # Immutable snapshot of C `pd_buf_desc_t`.
+  class BufferDesc
+    attr_reader :slot_id, :generation, :state, :refcount, :dtype, :ndim,
+                :owner_actor_id, :crc32c, :offset, :size, :shape, :strides
+
+    def self.from_struct(st)
+      ptr = st.to_ptr
+      ndim = st.ndim
+      shape_all = ptr[48, 32].unpack("q<4")
+      strides_all = ptr[80, 32].unpack("q<4")
+      count = ndim <= MAX_DIMS ? ndim : MAX_DIMS
+      new(
+        slot_id: st.slot_id,
+        generation: st.generation,
+        state: st.state,
+        refcount: st.refcount,
+        dtype: st.dtype,
+        ndim: ndim,
+        owner_actor_id: st.owner_actor_id,
+        crc32c: st.crc32c,
+        offset: st.offset,
+        size: st.size,
+        shape: shape_all.first(count).freeze,
+        strides: strides_all.first(count).freeze
+      )
+    end
+
+    def initialize(slot_id:, generation:, state:, refcount:, dtype:, ndim:,
+                   owner_actor_id:, crc32c:, offset:, size:, shape:, strides:)
+      @slot_id = slot_id
+      @generation = generation
+      @state = state
+      @refcount = refcount
+      @dtype = dtype
+      @ndim = ndim
+      @owner_actor_id = owner_actor_id
+      @crc32c = crc32c
+      @offset = offset
+      @size = size
+      @shape = shape.dup.freeze
+      @strides = strides.dup.freeze
+      freeze
+    end
+
+    def state_name
+      SlotState.name_of(@state)
+    end
+
+    def dtype_name
+      DType.name_of(@dtype)
+    end
+
+    def to_h
+      {
+        slot_id: @slot_id,
+        generation: @generation,
+        state: @state,
+        refcount: @refcount,
+        dtype: @dtype,
+        ndim: @ndim,
+        owner_actor_id: @owner_actor_id,
+        crc32c: @crc32c,
+        offset: @offset,
+        size: @size,
+        shape: @shape,
+        strides: @strides
+      }
+    end
+
+    def ==(other)
+      other.is_a?(BufferDesc) && to_h == other.to_h
+    end
+  end
+
+  # Immutable snapshot of C `pd_event_t`.
+  class Event
+    attr_reader :seq, :lamport_ts, :prev_causal_seq, :meta, :actor_id, :runtime,
+                :op, :slot_id, :generation, :payload_crc32c, :payload_bytes,
+                :tag, :state_hash, :reserved, :next_cursor
+
+    def self.from_struct(st, next_cursor: nil)
+      ptr = st.to_ptr
+      new(
+        seq: st.seq,
+        lamport_ts: st.lamport_ts,
+        prev_causal_seq: st.prev_causal_seq,
+        meta: ptr[24, 16].unpack("Q<2").freeze,
+        actor_id: st.actor_id,
+        runtime: st.runtime,
+        op: st.op,
+        slot_id: st.slot_id,
+        generation: st.generation,
+        payload_crc32c: st.payload_crc32c,
+        payload_bytes: st.payload_bytes,
+        tag: Native.decode_c_string(ptr, 72, TAG_LEN),
+        state_hash: st.state_hash,
+        reserved: ptr[112, 16].unpack("C16").freeze,
+        next_cursor: next_cursor || (st.seq + 1)
+      )
+    end
+
+    def initialize(seq:, lamport_ts:, prev_causal_seq:, meta:, actor_id:, runtime:,
+                   op:, slot_id:, generation:, payload_crc32c:, payload_bytes:,
+                   tag:, state_hash:, reserved:, next_cursor: nil)
+      @seq = seq
+      @lamport_ts = lamport_ts
+      @prev_causal_seq = prev_causal_seq
+      @meta = meta.dup.freeze
+      @actor_id = actor_id
+      @runtime = runtime
+      @op = op
+      @slot_id = slot_id
+      @generation = generation
+      @payload_crc32c = payload_crc32c
+      @payload_bytes = payload_bytes
+      @tag = tag.dup.freeze
+      @state_hash = state_hash
+      @reserved = reserved.dup.freeze
+      @next_cursor = next_cursor || (seq + 1)
+      freeze
+    end
+
+    def runtime_name
+      Runtime.name_of(@runtime)
+    end
+
+    def op_name
+      Op.name_of(@op)
+    end
+
+    def to_h
+      {
+        seq: @seq,
+        lamport_ts: @lamport_ts,
+        prev_causal_seq: @prev_causal_seq,
+        meta: @meta,
+        actor_id: @actor_id,
+        runtime: @runtime,
+        op: @op,
+        slot_id: @slot_id,
+        generation: @generation,
+        payload_crc32c: @payload_crc32c,
+        payload_bytes: @payload_bytes,
+        tag: @tag,
+        state_hash: @state_hash,
+        reserved: @reserved
+      }
+    end
+
+    def ==(other)
+      other.is_a?(Event) && to_h == other.to_h
+    end
+  end
+
+  # Immutable snapshot of C `pd_arena_stats_t`.
+  class Stats
+    attr_reader :arena_bytes, :data_capacity, :data_used, :free_bytes,
+                :total_slots, :active_slots, :ring_capacity, :reserved,
+                :total_events, :current_lamport_ts, :seed, :state_hash
+
+    def self.from_struct(st)
+      new(
+        arena_bytes: st.arena_bytes,
+        data_capacity: st.data_capacity,
+        data_used: st.data_used,
+        free_bytes: st.free_bytes,
+        total_slots: st.total_slots,
+        active_slots: st.active_slots,
+        ring_capacity: st.ring_capacity,
+        reserved: st.reserved,
+        total_events: st.total_events,
+        current_lamport_ts: st.current_lamport_ts,
+        seed: st.seed,
+        state_hash: st.state_hash
+      )
+    end
+
+    def initialize(arena_bytes:, data_capacity:, data_used:, free_bytes:,
+                   total_slots:, active_slots:, ring_capacity:, reserved:,
+                   total_events:, current_lamport_ts:, seed:, state_hash:)
+      @arena_bytes = arena_bytes
+      @data_capacity = data_capacity
+      @data_used = data_used
+      @free_bytes = free_bytes
+      @total_slots = total_slots
+      @active_slots = active_slots
+      @ring_capacity = ring_capacity
+      @reserved = reserved
+      @total_events = total_events
+      @current_lamport_ts = current_lamport_ts
+      @seed = seed
+      @state_hash = state_hash
+      freeze
+    end
+
+    def to_h
+      {
+        arena_bytes: @arena_bytes,
+        data_capacity: @data_capacity,
+        data_used: @data_used,
+        free_bytes: @free_bytes,
+        total_slots: @total_slots,
+        active_slots: @active_slots,
+        ring_capacity: @ring_capacity,
+        reserved: @reserved,
+        total_events: @total_events,
+        current_lamport_ts: @current_lamport_ts,
+        seed: @seed,
+        state_hash: @state_hash
+      }
+    end
+
+    def ==(other)
+      other.is_a?(Stats) && to_h == other.to_h
+    end
+  end
+
+  # Immutable snapshot of C `pd_verify_report_t`.
+  class VerifyReport
+    attr_reader :event_count, :causal_edges_checked, :buffers_checked,
+                :final_state_hash, :status, :first_bad_index, :message
+
+    def self.from_struct(st)
+      ptr = st.to_ptr
+      new(
+        event_count: st.event_count,
+        causal_edges_checked: st.causal_edges_checked,
+        buffers_checked: st.buffers_checked,
+        final_state_hash: st.final_state_hash,
+        status: st.status,
+        first_bad_index: st.first_bad_index,
+        message: Native.decode_c_string(ptr, 40, 128)
+      )
+    end
+
+    def initialize(event_count:, causal_edges_checked:, buffers_checked:,
+                   final_state_hash:, status:, first_bad_index:, message:)
+      @event_count = event_count
+      @causal_edges_checked = causal_edges_checked
+      @buffers_checked = buffers_checked
+      @final_state_hash = final_state_hash
+      @status = status
+      @first_bad_index = first_bad_index
+      @message = message.dup.freeze
+      freeze
+    end
+
+    def ok?
+      @status == Status::OK
+    end
+
+    def to_h
+      {
+        event_count: @event_count,
+        causal_edges_checked: @causal_edges_checked,
+        buffers_checked: @buffers_checked,
+        final_state_hash: @final_state_hash,
+        status: @status,
+        first_bad_index: @first_bad_index,
+        message: @message
+      }
+    end
+
+    def ==(other)
+      other.is_a?(VerifyReport) && to_h == other.to_h
+    end
+  end
+
+  # Result returned by `Arena#publish` and `Arena#log_event`.
+  class PublishReceipt
+    attr_reader :seq, :lamport_ts
+
+    def initialize(seq, lamport_ts)
+      @seq = seq
+      @lamport_ts = lamport_ts
+      freeze
+    end
+
+    def to_i
+      @seq
+    end
+
+    def to_a
+      [@seq, @lamport_ts]
+    end
+
+    def to_h
+      { seq: @seq, lamport_ts: @lamport_ts }
+    end
+
+    def ==(other)
+      other.is_a?(PublishReceipt) && @seq == other.seq && @lamport_ts == other.lamport_ts
+    end
+  end
+
+  # Result returned by `PolyDet.replay_trace_file` and `PolyDet::Replayer#replay`.
+  class ReplayResult
+    attr_reader :replayed_events, :final_state_hash, :report
+
+    def initialize(replayed_events:, final_state_hash:, report:)
+      @replayed_events = replayed_events
+      @final_state_hash = final_state_hash
+      @report = report
+      freeze
+    end
+
+    def status
+      @report.status
+    end
+
+    def ok?
+      @report.ok?
+    end
+
+    def event_count
+      @report.event_count
+    end
+
+    def causal_edges_checked
+      @report.causal_edges_checked
+    end
+
+    def buffers_checked
+      @report.buffers_checked
+    end
+
+    def first_bad_index
+      @report.first_bad_index
+    end
+
+    def message
+      @report.message
+    end
+
+    def to_h
+      {
+        replayed_events: @replayed_events,
+        final_state_hash: @final_state_hash,
+        report: @report.to_h
+      }
+    end
+
+    def ==(other)
+      other.is_a?(ReplayResult) &&
+        @replayed_events == other.replayed_events &&
+        @final_state_hash == other.final_state_hash &&
+        @report == other.report
+    end
+  end
+
+  # Mutable cursor wrapper for `Arena#consume_next`.
+  class Cursor
+    attr_accessor :seq
+
+    def initialize(seq = 0)
+      @seq = Native.validate_u64!(seq, :cursor_seq)
+    end
+
+    def to_i
+      @seq
+    end
+  end
+
+  # Deterministic SplitMix/xorshift PRNG backed by `pd_prng_next`.
+  class Prng
+    attr_reader :state
+
+    def initialize(seed = 1)
+      @state = Native.validate_u64!(seed, :seed)
+    end
+
+    def next_u64
+      val, @state = PolyDet.prng_next(@state)
+      val
+    end
+    alias next next_u64
+  end
+
+  # Zero-copy handle to a generational shared-memory buffer inside `PolyDet::Arena`.
+  class Buffer
+    attr_reader :arena, :slot_id, :generation, :actor_id, :runtime,
+                :dtype, :shape, :strides, :size
+
+    def initialize(arena:, slot_id:, generation:, size:, actor_id: 0,
+                   runtime: Runtime::RUBY, dtype: DType::BYTES,
+                   shape: [].freeze, strides: [].freeze)
+      @arena = arena
+      @slot_id = slot_id
+      @generation = generation
+      @size = size
+      @actor_id = actor_id
+      @runtime = runtime
+      @dtype = dtype
+      @shape = shape.dup.freeze
+      @strides = strides.dup.freeze
+    end
+
+    # Returns a sized `Fiddle::Pointer` pointing directly into the mmap payload.
+    def pointer
+      @arena.data_pointer(@slot_id, @generation)
+    end
+    alias data_ptr pointer
+
+    # Reads current `BufferDesc` metadata for this slot from C.
+    def info
+      @arena.buffer_info(@slot_id)
+    end
+
+    # Refreshes cached metadata from C and checks generation validity.
+    def refresh!
+      desc = info
+      if desc.state == SlotState::FREE || desc.generation != @generation
+        raise StaleGenerationError.new(
+          "stale or released buffer (slot=#{@slot_id}, expected_gen=#{@generation}, actual_gen=#{desc.generation})",
+          Status::ERR_STALE_GEN
+        )
+      end
+      @dtype = desc.dtype
+      @size = desc.size
+      @shape = desc.shape
+      @strides = desc.strides
+      @actor_id = desc.owner_actor_id
+      desc
+    end
+
+    def crc32c
+      info.crc32c
+    end
+
+    # Computes live CRC32C directly over the mmap bytes without Ruby copy.
+    def compute_crc32c
+      ptr = pointer
+      PolyDet.crc32c(ptr, ptr.size)
+    end
+
+    def verify_crc(expected_crc = nil)
+      @arena.verify_crc(@slot_id, @generation, expected_crc)
+    end
+
+    def acquire
+      @arena.acquire(@slot_id, @generation)
+      self
+    end
+
+    def release(actor_id: @actor_id, runtime: @runtime, prev_causal_seq: 0)
+      @arena.release(@slot_id, @generation, actor_id: actor_id, runtime: runtime, prev_causal_seq: prev_causal_seq)
+    end
+
+    def publish(actor_id: @actor_id, runtime: @runtime, prev_causal_seq: 0, tag: nil, meta: nil)
+      @arena.publish(
+        @slot_id,
+        @generation,
+        actor_id: actor_id,
+        runtime: runtime,
+        prev_causal_seq: prev_causal_seq,
+        tag: tag,
+        meta: meta
+      )
+    end
+
+    # Zero-copy byte slice read directly from `Fiddle::Pointer`.
+    def read_bytes(offset = 0, length = nil)
+      ptr = pointer
+      off = Integer(offset)
+      total = ptr.size
+      raise RangeError, "negative offset #{off}" if off < 0
+      raise RangeError, "offset #{off} exceeds buffer size #{total}" if off > total
+
+      len = length.nil? ? (total - off) : Integer(length)
+      raise RangeError, "negative length #{len}" if len < 0
+      raise RangeError, "read [#{off}, #{off + len}) exceeds buffer size #{total}" if off + len > total
+      return "".b if len == 0
+
+      ptr[off, len]
+    end
+
+    # Zero-copy byte slice write directly into `Fiddle::Pointer`.
+    def write_bytes(data, offset = 0)
+      bytes = String(data).b
+      ptr = pointer
+      off = Integer(offset)
+      total = ptr.size
+      raise RangeError, "negative offset #{off}" if off < 0
+      raise RangeError, "write [#{off}, #{off + bytes.bytesize}) exceeds buffer size #{total}" if off + bytes.bytesize > total
+
+      ptr[off, bytes.bytesize] = bytes if bytes.bytesize > 0
+      bytes.bytesize
+    end
+
+    def read_uint8_array(offset: 0, count: nil)
+      read_packed("C*", 1, offset: offset, count: count)
+    end
+
+    def write_uint8_array(values, offset: 0)
+      write_packed(values, "C*", 1, offset: offset)
+    end
+
+    def read_int32_array(offset: 0, count: nil)
+      read_packed("l<*", 4, offset: offset, count: count)
+    end
+
+    def write_int32_array(values, offset: 0)
+      write_packed(values, "l<*", 4, offset: offset)
+    end
+
+    def read_int64(index = 0)
+      idx = Integer(index)
+      raise RangeError, "negative index #{idx}" if idx < 0
+
+      read_packed("q<", 8, offset: idx * 8, count: 1).first
+    end
+
+    def write_int64(index, value)
+      idx = Integer(index)
+      raise RangeError, "negative index #{idx}" if idx < 0
+
+      write_packed([Integer(value)], "q<", 8, offset: idx * 8)
+      value
+    end
+
+    def read_int64_array(offset: 0, count: nil)
+      read_packed("q<*", 8, offset: offset, count: count)
+    end
+
+    def write_int64_array(values, offset: 0)
+      write_packed(values, "q<*", 8, offset: offset)
+    end
+
+    def read_float32_array(offset: 0, count: nil)
+      read_packed("e*", 4, offset: offset, count: count)
+    end
+
+    def write_float32_array(values, offset: 0)
+      write_packed(values, "e*", 4, offset: offset)
+    end
+
+    def read_float64(index = 0)
+      idx = Integer(index)
+      raise RangeError, "negative index #{idx}" if idx < 0
+
+      read_packed("E", 8, offset: idx * 8, count: 1).first
+    end
+
+    def write_float64(index, value)
+      idx = Integer(index)
+      raise RangeError, "negative index #{idx}" if idx < 0
+
+      write_packed([Float(value)], "E", 8, offset: idx * 8)
+      value
+    end
+
+    def read_float64_array(offset: 0, count: nil)
+      read_packed("E*", 8, offset: offset, count: count)
+    end
+
+    def write_float64_array(values, offset: 0)
+      write_packed(values, "E*", 8, offset: offset)
+    end
+
+    private
+
+    def read_packed(format, elem_size, offset: 0, count: nil)
+      ptr = pointer
+      off = Integer(offset)
+      total = ptr.size
+      raise RangeError, "negative offset #{off}" if off < 0
+      raise RangeError, "offset #{off} exceeds buffer size #{total}" if off > total
+
+      elems = count.nil? ? ((total - off) / elem_size) : Integer(count)
+      raise RangeError, "negative count #{elems}" if elems < 0
+
+      byte_len = elems * elem_size
+      raise RangeError, "read [#{off}, #{off + byte_len}) exceeds buffer size #{total}" if off + byte_len > total
+      return [] if elems == 0
+
+      ptr[off, byte_len].unpack(format)
+    end
+
+    def write_packed(values, format, elem_size, offset: 0)
+      arr = values.to_a
+      return 0 if arr.empty?
+
+      packed = arr.pack(format)
+      raise ArgumentError, "packed payload alignment mismatch" unless (packed.bytesize % elem_size).zero?
+
+      write_bytes(packed, offset)
+      arr.length
+    end
+  end
+
+  # Managed handle to a shared-memory `pd_arena_t*` arena.
+  class Arena
+    # Separate state box so ObjectSpace finalizer never holds a reference to Arena.
+    State = Struct.new(:ptr, :closed)
+    private_constant :State
+
+    attr_reader :name
+
+    def self.make_finalizer(state)
+      proc do
+        unless state.closed
+          state.closed = true
+          ptr = state.ptr
+          state.ptr = nil
+          Native.pd_arena_close(ptr) if ptr && !ptr.null?
+        end
+      end
+    end
+
+    def self.create(name, arena_bytes, ring_capacity: MIN_RING_CAP, seed: 1)
+      Native.ensure_loaded!
+      c_name = Native.validate_c_string!(name, :name)
+      bytes = Native.validate_u64!(arena_bytes, :arena_bytes)
+      ring_cap = Native.validate_u32!(ring_capacity, :ring_capacity)
+      seed_val = Native.validate_u64!(seed, :seed)
+
+      ptr = nil
+      err = Native.with_i32_out do |out_err|
+        ptr = Native.pd_arena_create(c_name, bytes, ring_cap, seed_val, out_err)
+      end
+      Native.check_status!(err, "pd_arena_create(#{c_name})")
+      raise Error, "pd_arena_create returned NULL without error" if ptr.nil? || ptr.null?
+
+      arena = new(c_name, ptr)
+      return arena unless block_given?
+
+      begin
+        yield arena
+      ensure
+        arena.close
+      end
+    end
+
+    def self.open(name)
+      Native.ensure_loaded!
+      c_name = Native.validate_c_string!(name, :name)
+
+      ptr = nil
+      err = Native.with_i32_out do |out_err|
+        ptr = Native.pd_arena_open(c_name, out_err)
+      end
+      Native.check_status!(err, "pd_arena_open(#{c_name})")
+      raise Error, "pd_arena_open returned NULL without error" if ptr.nil? || ptr.null?
+
+      arena = new(c_name, ptr)
+      return arena unless block_given?
+
+      begin
+        yield arena
+      ensure
+        arena.close
+      end
+    end
+
+    def self.unlink(name, missing_ok: false)
+      PolyDet.unlink(name, missing_ok: missing_ok)
+    end
+
+    def initialize(name, ptr)
+      @name = name.dup.freeze
+      @state = State.new(ptr, false)
+      @cursors = {}
+      ObjectSpace.define_finalizer(self, self.class.make_finalizer(@state))
+    end
+    private_class_method :new
+
+    def closed?
+      @state.closed
+    end
+
+    def close
+      return nil if @state.closed
+
+      @state.closed = true
+      ptr = @state.ptr
+      @state.ptr = nil
+      Native.pd_arena_close(ptr) if ptr && !ptr.null?
+      nil
+    end
+
+    def register_actor(actor_id, runtime: Runtime::RUBY)
+      check_open!
+      aid = Native.validate_u32!(actor_id, :actor_id)
+      rt = Runtime.resolve(runtime)
+      rc = Native.pd_arena_register_actor(arena_ptr, aid, rt)
+      Native.check_status!(rc, "pd_arena_register_actor")
+      true
+    end
+
+    def stats
+      check_open!
+      Native::StatsStruct.malloc(Fiddle::RUBY_FREE) do |st|
+        rc = Native.pd_arena_stats(arena_ptr, st.to_ptr)
+        Native.check_status!(rc, "pd_arena_stats")
+        Stats.from_struct(st)
+      end
+    end
+
+    def verify_heap
+      check_open!
+      rc = Native.pd_arena_verify_heap(arena_ptr)
+      Native.check_status!(rc, "pd_arena_verify_heap")
+      true
+    end
+
+    def alloc_buffer(size = nil, actor_id: 0, runtime: Runtime::RUBY,
+                     dtype: DType::BYTES, shape: nil, strides: nil)
+      check_open!
+      dtype_id = DType.resolve(dtype)
+      runtime_id = Runtime.resolve(runtime)
+      aid = Native.validate_u32!(actor_id, :actor_id)
+
+      shape_arr = shape ? Array(shape).map { |d| Integer(d) } : nil
+      if shape_arr && shape_arr.length > MAX_DIMS
+        raise ArgumentError, "shape dimensions (#{shape_arr.length}) exceed MAX_DIMS (#{MAX_DIMS})"
+      end
+      raise ArgumentError, "shape dimensions must be non-negative" if shape_arr&.any?(&:negative?)
+
+      ndim = shape_arr ? shape_arr.length : 0
+      strides_arr = strides ? Array(strides).map { |s| Integer(s) } : nil
+      if strides_arr && strides_arr.length != ndim
+        raise ArgumentError, "strides length (#{strides_arr.length}) must match shape ndim (#{ndim})"
+      end
+
+      byte_size =
+        if !size.nil?
+          Native.validate_u64!(size, :size)
+        elsif shape_arr
+          elem_count = shape_arr.empty? ? 0 : shape_arr.reduce(1, :*)
+          Native.validate_u64!(elem_count * DType.byte_size(dtype_id), :size)
+        else
+          raise ArgumentError, "either size or shape must be provided"
+        end
+
+      slot_id = 0
+      generation = 0
+      rc = Status::OK
+      Native.with_optional_i64_array(shape_arr) do |shape_ptr|
+        Native.with_optional_i64_array(strides_arr) do |strides_ptr|
+          slot_id, generation = Native.with_two_u32_out do |out_slot, out_gen|
+            rc = Native.pd_buf_alloc(
+              arena_ptr, aid, runtime_id, byte_size, dtype_id,
+              ndim, shape_ptr, strides_ptr, out_slot, out_gen
+            )
+          end
+        end
+      end
+      Native.check_status!(rc, "pd_buf_alloc")
+
+      desc = buffer_info(slot_id)
+      Buffer.new(
+        arena: self,
+        slot_id: slot_id,
+        generation: generation,
+        size: desc.size,
+        actor_id: aid,
+        runtime: runtime_id,
+        dtype: desc.dtype,
+        shape: desc.shape,
+        strides: desc.strides
+      )
+    end
+
+    def alloc_bytes(size, actor_id: 0, runtime: Runtime::RUBY)
+      alloc_buffer(size, actor_id: actor_id, runtime: runtime, dtype: DType::BYTES)
+    end
+
+    def alloc_float64(count_or_shape, actor_id: 0, runtime: Runtime::RUBY)
+      shape = count_or_shape.is_a?(Array) ? count_or_shape : [Integer(count_or_shape)]
+      alloc_buffer(nil, actor_id: actor_id, runtime: runtime, dtype: DType::FLOAT64, shape: shape)
+    end
+
+    def alloc_int64(count_or_shape, actor_id: 0, runtime: Runtime::RUBY)
+      shape = count_or_shape.is_a?(Array) ? count_or_shape : [Integer(count_or_shape)]
+      alloc_buffer(nil, actor_id: actor_id, runtime: runtime, dtype: DType::INT64, shape: shape)
+    end
+
+    def buffer_info(slot_id)
+      check_open!
+      sid = Native.validate_u32!(slot_id, :slot_id)
+      Native::BufDescStruct.malloc(Fiddle::RUBY_FREE) do |st|
+        rc = Native.pd_buf_info(arena_ptr, sid, st.to_ptr)
+        Native.check_status!(rc, "pd_buf_info")
+        BufferDesc.from_struct(st)
+      end
+    end
+
+    def data_pointer(slot_id, generation)
+      check_open!
+      sid = Native.validate_u32!(slot_id, :slot_id)
+      gen = Native.validate_u32!(generation, :generation)
+      ptr = nil
+      byte_size = Native.with_u64_out do |out_size|
+        ptr = Native.pd_buf_data_ptr(arena_ptr, sid, gen, out_size)
+      end
+      raise_data_ptr_error!(sid, gen) if ptr.nil? || ptr.null?
+
+      Fiddle::Pointer.new(ptr.to_i, byte_size)
+    end
+
+    # Wraps an existing `(slot_id, generation)` buffer after checking liveness.
+    def buffer(slot_id, generation, actor_id: 0, runtime: Runtime::RUBY)
+      sid = Native.validate_u32!(slot_id, :slot_id)
+      gen = Native.validate_u32!(generation, :generation)
+      aid = Native.validate_u32!(actor_id, :actor_id)
+      rt = Runtime.resolve(runtime)
+
+      desc = buffer_info(sid)
+      if desc.state == SlotState::FREE || desc.generation != gen
+        raise StaleGenerationError.new(
+          "stale or released buffer (slot=#{sid}, expected_gen=#{gen}, actual_gen=#{desc.generation})",
+          Status::ERR_STALE_GEN
+        )
+      end
+      data_pointer(sid, gen)
+
+      Buffer.new(
+        arena: self,
+        slot_id: sid,
+        generation: gen,
+        size: desc.size,
+        actor_id: aid,
+        runtime: rt,
+        dtype: desc.dtype,
+        shape: desc.shape,
+        strides: desc.strides
+      )
+    end
+
+    def acquire(slot_id, generation)
+      check_open!
+      sid = Native.validate_u32!(slot_id, :slot_id)
+      gen = Native.validate_u32!(generation, :generation)
+      rc = Native.pd_buf_acquire(arena_ptr, sid, gen)
+      Native.check_status!(rc, "pd_buf_acquire")
+      buffer(sid, gen)
+    end
+
+    def release(slot_id, generation, actor_id: 0, runtime: Runtime::RUBY, prev_causal_seq: 0)
+      check_open!
+      sid = Native.validate_u32!(slot_id, :slot_id)
+      gen = Native.validate_u32!(generation, :generation)
+      aid = Native.validate_u32!(actor_id, :actor_id)
+      rt = Runtime.resolve(runtime)
+      prev_seq = Native.extract_causal_seq(prev_causal_seq)
+
+      rc = Status::OK
+      out_seq = Native.with_u64_out do |seq_ptr|
+        rc = Native.pd_buf_release(arena_ptr, aid, rt, sid, gen, prev_seq, seq_ptr)
+      end
+      Native.check_status!(rc, "pd_buf_release")
+      out_seq
+    end
+
+    def publish(slot_or_buffer, generation = nil, actor_id: nil, runtime: nil,
+                prev_causal_seq: 0, tag: nil, meta: nil)
+      check_open!
+      if slot_or_buffer.is_a?(Buffer)
+        sid = slot_or_buffer.slot_id
+        gen = generation.nil? ? slot_or_buffer.generation : Native.validate_u32!(generation, :generation)
+        aid = Native.validate_u32!(actor_id.nil? ? slot_or_buffer.actor_id : actor_id, :actor_id)
+        rt = Runtime.resolve(runtime.nil? ? slot_or_buffer.runtime : runtime)
+      else
+        raise ArgumentError, "generation is required when publishing by slot_id" if generation.nil?
+
+        sid = Native.validate_u32!(slot_or_buffer, :slot_id)
+        gen = Native.validate_u32!(generation, :generation)
+        aid = Native.validate_u32!(actor_id.nil? ? 0 : actor_id, :actor_id)
+        rt = Runtime.resolve(runtime.nil? ? Runtime::RUBY : runtime)
+      end
+
+      prev_seq = Native.extract_causal_seq(prev_causal_seq)
+      c_tag = Native.validate_c_string!(tag, :tag, allow_nil: true)
+
+      rc = Status::OK
+      seq = 0
+      ts = 0
+      Native.with_optional_meta(meta) do |meta_ptr|
+        seq, ts = Native.with_two_u64_out do |out_seq, out_ts|
+          rc = Native.pd_publish(
+            arena_ptr, aid, rt, sid, gen, prev_seq, c_tag, meta_ptr, out_seq, out_ts
+          )
+        end
+      end
+      Native.check_status!(rc, "pd_publish")
+      PublishReceipt.new(seq, ts)
+    end
+
+    def consume_next_with_cursor(actor_id, cursor = 0, runtime: Runtime::RUBY)
+      check_open!
+      aid = Native.validate_u32!(actor_id, :actor_id)
+      rt = Runtime.resolve(runtime)
+      cur_val = Native.validate_u64!(cursor.respond_to?(:seq) ? cursor.seq : cursor, :cursor_seq)
+
+      rc = Status::OK
+      event = nil
+      new_cursor = Native.with_u64_out do |cur_ptr|
+        cur_ptr[0, 8] = [cur_val].pack("Q<")
+        Native::EventStruct.malloc(Fiddle::RUBY_FREE) do |ev_st|
+          rc = Native.pd_consume_next(arena_ptr, aid, rt, cur_ptr, ev_st.to_ptr)
+          if rc == Status::OK
+            updated = cur_ptr[0, 8].unpack1("Q<")
+            event = Event.from_struct(ev_st, next_cursor: updated)
+          end
+        end
+      end
+      Native.check_status!(rc, "pd_consume_next")
+      cursor.seq = new_cursor if cursor.respond_to?(:seq=)
+      [event, new_cursor]
+    end
+
+    def consume_next(actor_id, cursor = nil, runtime: Runtime::RUBY)
+      aid = Native.validate_u32!(actor_id, :actor_id)
+      use_internal = cursor.nil?
+      cur = use_internal ? (@cursors[aid] ||= 0) : cursor
+      event, new_cursor = consume_next_with_cursor(aid, cur, runtime: runtime)
+      @cursors[aid] = new_cursor if use_internal
+      event
+    end
+
+    def try_consume_next(actor_id, cursor = nil, runtime: Runtime::RUBY)
+      consume_next(actor_id, cursor, runtime: runtime)
+    rescue EmptyError
+      nil
+    end
+
+    def verify_crc(slot_id, generation, expected_crc = nil)
+      check_open!
+      sid = Native.validate_u32!(slot_id, :slot_id)
+      gen = Native.validate_u32!(generation, :generation)
+      crc = expected_crc.nil? ? buffer_info(sid).crc32c : Native.validate_u32!(expected_crc, :expected_crc)
+      rc = Native.pd_verify_buf_crc(arena_ptr, sid, gen, crc)
+      Native.check_status!(rc, "pd_verify_buf_crc")
+      true
+    end
+
+    def log_event(actor_id: 0, runtime: Runtime::RUBY, op: Op::CUSTOM,
+                  slot_id: 0, generation: 0, prev_causal_seq: 0, tag: nil, meta: nil)
+      check_open!
+      aid = Native.validate_u32!(actor_id, :actor_id)
+      rt = Runtime.resolve(runtime)
+      op_id = Op.resolve(op)
+      sid = Native.validate_u32!(slot_id, :slot_id)
+      gen = Native.validate_u32!(generation, :generation)
+      prev_seq = Native.extract_causal_seq(prev_causal_seq)
+      c_tag = Native.validate_c_string!(tag, :tag, allow_nil: true)
+
+      rc = Status::OK
+      seq = 0
+      ts = 0
+      Native.with_optional_meta(meta) do |meta_ptr|
+        seq, ts = Native.with_two_u64_out do |out_seq, out_ts|
+          rc = Native.pd_log_event(
+            arena_ptr, aid, rt, op_id, sid, gen, prev_seq, c_tag, meta_ptr, out_seq, out_ts
+          )
+        end
+      end
+      Native.check_status!(rc, "pd_log_event")
+      PublishReceipt.new(seq, ts)
+    end
+
+    def event_count
+      check_open!
+      Native.pd_event_count(arena_ptr)
+    end
+
+    def read_event(seq)
+      check_open!
+      seq_val = Native.validate_u64!(seq, :seq)
+      Native::EventStruct.malloc(Fiddle::RUBY_FREE) do |ev_st|
+        rc = Native.pd_read_event(arena_ptr, seq_val, ev_st.to_ptr)
+        Native.check_status!(rc, "pd_read_event")
+        Event.from_struct(ev_st)
+      end
+    end
+
+    def export_trace(path)
+      check_open!
+      c_path = Native.validate_c_string!(path, :path)
+      rc = Native.pd_trace_export(arena_ptr, c_path)
+      Native.check_status!(rc, "pd_trace_export(#{c_path})")
+      c_path
+    end
+
+    def verify_arena(raise_on_error: true)
+      check_open!
+      Native::VerifyReportStruct.malloc(Fiddle::RUBY_FREE) do |rep_st|
+        rc = Native.pd_trace_verify_arena(arena_ptr, rep_st.to_ptr)
+        report = VerifyReport.from_struct(rep_st)
+        Native.check_status!(rc, "pd_trace_verify_arena", report: report) if raise_on_error && rc != Status::OK
+        report
+      end
+    end
+
+    private
+
+    def check_open!
+      raise Error, "Arena '#{@name}' is closed" if @state.closed || @state.ptr.nil? || @state.ptr.null?
+    end
+
+    def arena_ptr
+      @state.ptr
+    end
+
+    def raise_data_ptr_error!(sid, gen)
+      desc = buffer_info(sid)
+      if desc.state == SlotState::FREE || desc.generation != gen
+        raise StaleGenerationError.new(
+          "stale or released buffer (slot=#{sid}, expected_gen=#{gen}, actual_gen=#{desc.generation})",
+          Status::ERR_STALE_GEN
+        )
+      end
+      raise Error.new("buffer data pointer unavailable (slot=#{sid}, gen=#{gen})", Status::ERR_INVALID)
+    end
+  end
+
+  # Trace verification and deterministic replay driver.
+  class Replayer
+    attr_reader :path
+
+    def self.open(path)
+      new(path)
+    end
+
+    def self.verify_file(path, raise_on_error: true)
+      PolyDet.verify_trace_file(path, raise_on_error: raise_on_error)
+    end
+
+    def self.replay_file(path, raise_on_error: true)
+      PolyDet.replay_trace_file(path, raise_on_error: raise_on_error)
+    end
+
+    def initialize(path)
+      @path = Native.validate_c_string!(path, :path).dup.freeze
+    end
+
+    def verify(raise_on_error: true)
+      self.class.verify_file(@path, raise_on_error: raise_on_error)
+    end
+
+    def replay(raise_on_error: true)
+      self.class.replay_file(@path, raise_on_error: raise_on_error)
+    end
+  end
+
+  class << self
+    def library_path
+      Native.loaded? ? Native.loaded_path : Native.candidate_library_path
+    end
+
+    def load_library!(path = nil)
+      Native.load!(path)
+    end
+
+    def loaded?
+      Native.loaded?
+    end
+
+    def unlink(name, missing_ok: false)
+      Native.ensure_loaded!
+      c_name = Native.validate_c_string!(name, :name)
+      rc = Native.pd_arena_unlink(c_name)
+      return false if missing_ok && rc == Status::ERR_NOENT
+
+      Native.check_status!(rc, "pd_arena_unlink(#{c_name})")
+      true
+    end
+
+    def verify_trace_file(path, raise_on_error: true)
+      Native.ensure_loaded!
+      c_path = Native.validate_c_string!(path, :path)
+      Native::VerifyReportStruct.malloc(Fiddle::RUBY_FREE) do |rep_st|
+        rc = Native.pd_trace_verify_file(c_path, rep_st.to_ptr)
+        report = VerifyReport.from_struct(rep_st)
+        Native.check_status!(rc, "pd_trace_verify_file(#{c_path})", report: report) if raise_on_error && rc != Status::OK
+        report
+      end
+    end
+
+    def replay_trace_file(path, raise_on_error: true)
+      Native.ensure_loaded!
+      c_path = Native.validate_c_string!(path, :path)
+      Native::VerifyReportStruct.malloc(Fiddle::RUBY_FREE) do |rep_st|
+        rc = Status::OK
+        replayed, final_hash = Native.with_two_u64_out do |out_events, out_hash|
+          rc = Native.pd_trace_replay_file(c_path, out_events, out_hash, rep_st.to_ptr)
+        end
+        report = VerifyReport.from_struct(rep_st)
+        Native.check_status!(rc, "pd_trace_replay_file(#{c_path})", report: report) if raise_on_error && rc != Status::OK
+        ReplayResult.new(
+          replayed_events: replayed,
+          final_state_hash: final_hash,
+          report: report
+        )
+      end
+    end
+
+    def crc32c(data, length = nil)
+      Native.ensure_loaded!
+      if data.is_a?(Fiddle::Pointer)
+        len = length.nil? ? data.size : Native.validate_u64!(length, :length)
+        return Native.pd_crc32c(len.zero? ? nil : data, len)
+      end
+
+      bytes = String(data).b
+      len = length.nil? ? bytes.bytesize : Native.validate_u64!(length, :length)
+      raise RangeError, "length #{len} exceeds data bytesize #{bytes.bytesize}" if len > bytes.bytesize
+
+      Native.pd_crc32c(len.zero? ? nil : bytes, len)
+    end
+
+    def prng_next(state)
+      Native.ensure_loaded!
+      s = Native.validate_u64!(state, :state)
+      val = 0
+      next_state = Native.with_u64_out do |state_ptr|
+        state_ptr[0, 8] = [s].pack("Q<")
+        val = Native.pd_prng_next(state_ptr)
+      end
+      [val, next_state]
+    end
+
+    def strerror(status)
+      Native.strerror(status)
+    end
+  end
+
+  # Eagerly bind when the shared library is already built; otherwise defer until first call.
+  begin
+    candidate = Native.candidate_library_path
+    env_lib = ENV["POLYDET_LIB"]
+    if (env_lib && !env_lib.empty? && File.exist?(env_lib)) || File.exist?(candidate)
+      Native.load!(candidate)
+    end
+  rescue Error
+    # Deferred loading will report exact diagnostics on first native invocation.
+  end
+end

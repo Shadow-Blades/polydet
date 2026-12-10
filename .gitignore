@@ -1,0 +1,23 @@
+# Build artifacts
+build/
+*.o
+*.so
+*.a
+
+# Python caches and packaging
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+.eggs/
+
+# Temporary arenas and trace dumps
+*.arena
+*.pdtr
+*.bin
+*.lock
+
+# OS / Editor
+.DS_Store
+*.swp

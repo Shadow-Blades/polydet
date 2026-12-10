@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install toolchain and runtimes
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc make python3 python3-pip ruby-full
+          python3 -m pip install --upgrade pip
+          python3 -m pip install "cffi>=1.15.0" "numpy>=1.22.0"
+
+      - name: Build C11 library and run unit + ASan/UBSan tests
+        run: make all test test-asan
+
+      - name: Run Python CFFI + NumPy test suite
+        run: PYTHONPATH=python python3 -m unittest discover -s python/tests -v
+
+      - name: Validate RBS signatures and run Ruby Fiddle Minitest suite
+        run: |
+          RBS_BIN=$(command -v rbs3.0 || command -v rbs || true)
+          if [ -z "$RBS_BIN" ]; then
+            gem install --no-document rbs
+            RBS_BIN=$(command -v rbs)
+          fi
+          "$RBS_BIN" -I ruby/sig parse ruby/sig/polydet.rbs
+          "$RBS_BIN" -I ruby/sig validate --silent
+          ruby -w -Iruby/lib ruby/test/test_polydet.rb -v
+
+      - name: Run cross-runtime Python <-> Ruby integration tests and benchmark
+        run: |
+          PYTHONPATH=python python3 -m unittest discover -s integration -p 'test_*.py' -v
+          PYTHONPATH=python python3 integration/benchmark.py

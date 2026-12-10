@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "polydet"
+version = "0.1.0"
+description = "Idiomatic zero-copy Python CFFI + NumPy bindings for the PolyDet deterministic shared-memory arena"
+readme = "../README.md"
+license = { text = "MIT" }
+authors = [{ name = "shadow-blades" }]
+requires-python = ">=3.10"
+keywords = [
+    "shared-memory",
+    "zero-copy",
+    "ipc",
+    "deterministic-replay",
+    "lamport-clock",
+    "cffi",
+    "numpy",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: C",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Topic :: Software Development :: Testing",
+    "Topic :: System :: Distributed Computing",
+]
+dependencies = [
+    "cffi>=1.15.0",
+    "numpy>=1.22.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Shadow-Blades/polydet"
+Repository = "https://github.com/Shadow-Blades/polydet"
+Issues = "https://github.com/Shadow-Blades/polydet/issues"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["polydet*"]

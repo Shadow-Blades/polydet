@@ -1,0 +1,567 @@
+# RBS type signatures for the PolyDet Ruby 3.0.2 Fiddle binding.
+
+module PolyDet
+  VERSION: String
+
+  MAGIC: Integer
+  TRACE_MAGIC: Integer
+  ABI_VERSION: Integer
+  MAX_DIMS: Integer
+  TAG_LEN: Integer
+  MAX_ACTORS: Integer
+  MAX_SLOTS: Integer
+  MIN_RING_CAP: Integer
+
+  PD_MAGIC: Integer
+  PD_TRACE_MAGIC: Integer
+  PD_ABI_VERSION: Integer
+  PD_MAX_DIMS: Integer
+  PD_TAG_LEN: Integer
+  PD_MAX_ACTORS: Integer
+  PD_MAX_SLOTS: Integer
+  PD_MIN_RING_CAP: Integer
+
+  PD_OK: Integer
+  PD_ERR_INVALID: Integer
+  PD_ERR_NOMEM: Integer
+  PD_ERR_NOENT: Integer
+  PD_ERR_EXISTS: Integer
+  PD_ERR_BUSY: Integer
+  PD_ERR_EMPTY: Integer
+  PD_ERR_CORRUPT: Integer
+  PD_ERR_CAUSAL: Integer
+  PD_ERR_STALE_GEN: Integer
+  PD_ERR_IO: Integer
+  PD_ERR_OVERFLOW: Integer
+
+  PD_DTYPE_BYTES: Integer
+  PD_DTYPE_UINT8: Integer
+  PD_DTYPE_INT32: Integer
+  PD_DTYPE_INT64: Integer
+  PD_DTYPE_FLOAT32: Integer
+  PD_DTYPE_FLOAT64: Integer
+
+  PD_RUNTIME_C: Integer
+  PD_RUNTIME_PYTHON: Integer
+  PD_RUNTIME_RUBY: Integer
+  PD_RUNTIME_GO: Integer
+  PD_RUNTIME_R: Integer
+
+  PD_OP_ARENA_INIT: Integer
+  PD_OP_BUF_ALLOC: Integer
+  PD_OP_BUF_PUBLISH: Integer
+  PD_OP_BUF_CONSUME: Integer
+  PD_OP_BUF_RELEASE: Integer
+  PD_OP_CUSTOM: Integer
+  PD_OP_CHECKPOINT: Integer
+
+  PD_SLOT_FREE: Integer
+  PD_SLOT_ALLOCATED: Integer
+  PD_SLOT_PUBLISHED: Integer
+
+  interface _BufferPointer
+    def to_i: () -> Integer
+    def size: () -> Integer
+    def null?: () -> bool
+    def []: (Integer, Integer) -> String
+    def []=: (Integer, Integer, String) -> String
+    def to_s: (?Integer) -> String
+  end
+
+  interface _CausalSource
+    def seq: () -> Integer
+  end
+
+  interface _Cursor
+    def seq: () -> Integer
+    def seq=: (Integer) -> Integer
+  end
+
+  type dtype_arg = Integer | Symbol
+  type runtime_arg = Integer | Symbol
+  type op_arg = Integer | Symbol
+  type causal_seq_arg = Integer | _CausalSource | nil
+  type cursor_arg = Integer | Cursor | _Cursor | nil
+
+  module Status
+    OK: Integer
+    ERR_INVALID: Integer
+    ERR_NOMEM: Integer
+    ERR_NOENT: Integer
+    ERR_EXISTS: Integer
+    ERR_BUSY: Integer
+    ERR_EMPTY: Integer
+    ERR_CORRUPT: Integer
+    ERR_CAUSAL: Integer
+    ERR_STALE_GEN: Integer
+    ERR_IO: Integer
+    ERR_OVERFLOW: Integer
+  end
+
+  module DType
+    BYTES: Integer
+    UINT8: Integer
+    INT32: Integer
+    INT64: Integer
+    FLOAT32: Integer
+    FLOAT64: Integer
+
+    SYMBOL_MAP: Hash[Symbol, Integer]
+    NAME_MAP: Hash[Integer, Symbol]
+    BYTE_SIZES: Hash[Integer, Integer]
+
+    def self.resolve: (dtype_arg dtype) -> Integer
+    def self.byte_size: (dtype_arg dtype) -> Integer
+    def self.name_of: (Integer dtype) -> Symbol?
+  end
+
+  module Runtime
+    C: Integer
+    PYTHON: Integer
+    RUBY: Integer
+    GO: Integer
+    R: Integer
+
+    SYMBOL_MAP: Hash[Symbol, Integer]
+    NAME_MAP: Hash[Integer, Symbol]
+
+    def self.resolve: (runtime_arg runtime) -> Integer
+    def self.name_of: (Integer runtime) -> Symbol?
+  end
+
+  module Op
+    ARENA_INIT: Integer
+    BUF_ALLOC: Integer
+    BUF_PUBLISH: Integer
+    BUF_CONSUME: Integer
+    BUF_RELEASE: Integer
+    CUSTOM: Integer
+    CHECKPOINT: Integer
+
+    SYMBOL_MAP: Hash[Symbol, Integer]
+    NAME_MAP: Hash[Integer, Symbol]
+
+    def self.resolve: (op_arg op) -> Integer
+    def self.name_of: (Integer op) -> Symbol?
+  end
+
+  module SlotState
+    FREE: Integer
+    ALLOCATED: Integer
+    PUBLISHED: Integer
+
+    NAME_MAP: Hash[Integer, Symbol]
+
+    def self.name_of: (Integer state) -> Symbol?
+  end
+
+  class Error < StandardError
+    attr_reader status: Integer?
+    attr_reader report: VerifyReport?
+
+    alias code status
+
+    def initialize: (?String? message, ?Integer? status, ?report: VerifyReport?) -> void
+  end
+
+  class InvalidError < Error
+  end
+
+  class NoMemError < Error
+  end
+
+  class NotFoundError < Error
+  end
+
+  class ExistsError < Error
+  end
+
+  class BusyError < Error
+  end
+
+  class EmptyError < Error
+  end
+
+  class CorruptDataError < Error
+  end
+
+  class CausalError < Error
+  end
+
+  class StaleGenerationError < Error
+  end
+
+  class IoError < Error
+  end
+
+  class OverflowError < Error
+  end
+
+  STATUS_EXCEPTION_MAP: Hash[Integer, singleton(Error)]
+
+  class BufferDesc
+    attr_reader slot_id: Integer
+    attr_reader generation: Integer
+    attr_reader state: Integer
+    attr_reader refcount: Integer
+    attr_reader dtype: Integer
+    attr_reader ndim: Integer
+    attr_reader owner_actor_id: Integer
+    attr_reader crc32c: Integer
+    attr_reader offset: Integer
+    attr_reader size: Integer
+    attr_reader shape: Array[Integer]
+    attr_reader strides: Array[Integer]
+
+    def initialize: (
+      slot_id: Integer,
+      generation: Integer,
+      state: Integer,
+      refcount: Integer,
+      dtype: Integer,
+      ndim: Integer,
+      owner_actor_id: Integer,
+      crc32c: Integer,
+      offset: Integer,
+      size: Integer,
+      shape: Array[Integer],
+      strides: Array[Integer]
+    ) -> void
+
+    def state_name: () -> Symbol?
+    def dtype_name: () -> Symbol?
+    def to_h: () -> Hash[Symbol, untyped]
+    def ==: (untyped other) -> bool
+  end
+
+  class Event
+    attr_reader seq: Integer
+    attr_reader lamport_ts: Integer
+    attr_reader prev_causal_seq: Integer
+    attr_reader meta: Array[Integer]
+    attr_reader actor_id: Integer
+    attr_reader runtime: Integer
+    attr_reader op: Integer
+    attr_reader slot_id: Integer
+    attr_reader generation: Integer
+    attr_reader payload_crc32c: Integer
+    attr_reader payload_bytes: Integer
+    attr_reader tag: String
+    attr_reader state_hash: Integer
+    attr_reader reserved: Array[Integer]
+    attr_reader next_cursor: Integer
+
+    def initialize: (
+      seq: Integer,
+      lamport_ts: Integer,
+      prev_causal_seq: Integer,
+      meta: Array[Integer],
+      actor_id: Integer,
+      runtime: Integer,
+      op: Integer,
+      slot_id: Integer,
+      generation: Integer,
+      payload_crc32c: Integer,
+      payload_bytes: Integer,
+      tag: String,
+      state_hash: Integer,
+      reserved: Array[Integer],
+      ?next_cursor: Integer?
+    ) -> void
+
+    def runtime_name: () -> Symbol?
+    def op_name: () -> Symbol?
+    def to_h: () -> Hash[Symbol, untyped]
+    def ==: (untyped other) -> bool
+  end
+
+  class Stats
+    attr_reader arena_bytes: Integer
+    attr_reader data_capacity: Integer
+    attr_reader data_used: Integer
+    attr_reader free_bytes: Integer
+    attr_reader total_slots: Integer
+    attr_reader active_slots: Integer
+    attr_reader ring_capacity: Integer
+    attr_reader reserved: Integer
+    attr_reader total_events: Integer
+    attr_reader current_lamport_ts: Integer
+    attr_reader seed: Integer
+    attr_reader state_hash: Integer
+
+    def initialize: (
+      arena_bytes: Integer,
+      data_capacity: Integer,
+      data_used: Integer,
+      free_bytes: Integer,
+      total_slots: Integer,
+      active_slots: Integer,
+      ring_capacity: Integer,
+      reserved: Integer,
+      total_events: Integer,
+      current_lamport_ts: Integer,
+      seed: Integer,
+      state_hash: Integer
+    ) -> void
+
+    def to_h: () -> Hash[Symbol, Integer]
+    def ==: (untyped other) -> bool
+  end
+
+  class VerifyReport
+    attr_reader event_count: Integer
+    attr_reader causal_edges_checked: Integer
+    attr_reader buffers_checked: Integer
+    attr_reader final_state_hash: Integer
+    attr_reader status: Integer
+    attr_reader first_bad_index: Integer
+    attr_reader message: String
+
+    def initialize: (
+      event_count: Integer,
+      causal_edges_checked: Integer,
+      buffers_checked: Integer,
+      final_state_hash: Integer,
+      status: Integer,
+      first_bad_index: Integer,
+      message: String
+    ) -> void
+
+    def ok?: () -> bool
+    def to_h: () -> Hash[Symbol, untyped]
+    def ==: (untyped other) -> bool
+  end
+
+  class PublishReceipt
+    attr_reader seq: Integer
+    attr_reader lamport_ts: Integer
+
+    def initialize: (Integer seq, Integer lamport_ts) -> void
+
+    def to_i: () -> Integer
+    def to_a: () -> [Integer, Integer]
+    def to_h: () -> Hash[Symbol, Integer]
+    def ==: (untyped other) -> bool
+  end
+
+  class ReplayResult
+    attr_reader replayed_events: Integer
+    attr_reader final_state_hash: Integer
+    attr_reader report: VerifyReport
+
+    def initialize: (
+      replayed_events: Integer,
+      final_state_hash: Integer,
+      report: VerifyReport
+    ) -> void
+
+    def status: () -> Integer
+    def ok?: () -> bool
+    def event_count: () -> Integer
+    def causal_edges_checked: () -> Integer
+    def buffers_checked: () -> Integer
+    def first_bad_index: () -> Integer
+    def message: () -> String
+    def to_h: () -> Hash[Symbol, untyped]
+    def ==: (untyped other) -> bool
+  end
+
+  class Cursor
+    attr_accessor seq: Integer
+
+    def initialize: (?Integer seq) -> void
+    def to_i: () -> Integer
+  end
+
+  class Prng
+    attr_reader state: Integer
+
+    def initialize: (?Integer seed) -> void
+    def next_u64: () -> Integer
+    alias next next_u64
+  end
+
+  class Buffer
+    attr_reader arena: Arena
+    attr_reader slot_id: Integer
+    attr_reader generation: Integer
+    attr_reader actor_id: Integer
+    attr_reader runtime: Integer
+    attr_reader dtype: Integer
+    attr_reader shape: Array[Integer]
+    attr_reader strides: Array[Integer]
+    attr_reader size: Integer
+
+    def initialize: (
+      arena: Arena,
+      slot_id: Integer,
+      generation: Integer,
+      size: Integer,
+      ?actor_id: Integer,
+      ?runtime: Integer,
+      ?dtype: Integer,
+      ?shape: Array[Integer],
+      ?strides: Array[Integer]
+    ) -> void
+
+    def pointer: () -> _BufferPointer
+    alias data_ptr pointer
+    def info: () -> BufferDesc
+    def refresh!: () -> BufferDesc
+    def crc32c: () -> Integer
+    def compute_crc32c: () -> Integer
+    def verify_crc: (?Integer? expected_crc) -> bool
+    def acquire: () -> self
+    def release: (?actor_id: Integer, ?runtime: runtime_arg, ?prev_causal_seq: causal_seq_arg) -> Integer
+    def publish: (
+      ?actor_id: Integer,
+      ?runtime: runtime_arg,
+      ?prev_causal_seq: causal_seq_arg,
+      ?tag: String?,
+      ?meta: Array[Integer]?
+    ) -> PublishReceipt
+
+    def read_bytes: (?Integer offset, ?Integer? length) -> String
+    def write_bytes: (String data, ?Integer offset) -> Integer
+
+    def read_uint8_array: (?offset: Integer, ?count: Integer?) -> Array[Integer]
+    def write_uint8_array: (Array[Integer] values, ?offset: Integer) -> Integer
+
+    def read_int32_array: (?offset: Integer, ?count: Integer?) -> Array[Integer]
+    def write_int32_array: (Array[Integer] values, ?offset: Integer) -> Integer
+
+    def read_int64: (?Integer index) -> Integer
+    def write_int64: (Integer index, Integer value) -> Integer
+    def read_int64_array: (?offset: Integer, ?count: Integer?) -> Array[Integer]
+    def write_int64_array: (Array[Integer] values, ?offset: Integer) -> Integer
+
+    def read_float32_array: (?offset: Integer, ?count: Integer?) -> Array[Float]
+    def write_float32_array: (Array[Float | Integer] values, ?offset: Integer) -> Integer
+
+    def read_float64: (?Integer index) -> Float
+    def write_float64: (Integer index, Float | Integer value) -> (Float | Integer)
+    def read_float64_array: (?offset: Integer, ?count: Integer?) -> Array[Float]
+    def write_float64_array: (Array[Float | Integer] values, ?offset: Integer) -> Integer
+  end
+
+  class Arena
+    attr_reader name: String
+
+    def self.create: (
+      String name,
+      Integer arena_bytes,
+      ?ring_capacity: Integer,
+      ?seed: Integer
+    ) -> Arena
+    | [T] (
+      String name,
+      Integer arena_bytes,
+      ?ring_capacity: Integer,
+      ?seed: Integer
+    ) { (Arena) -> T } -> T
+
+    def self.open: (String name) -> Arena
+    | [T] (String name) { (Arena) -> T } -> T
+
+    def self.unlink: (String name, ?missing_ok: bool) -> bool
+
+    def closed?: () -> bool
+    def close: () -> nil
+    def register_actor: (Integer actor_id, ?runtime: runtime_arg) -> bool
+    def stats: () -> Stats
+    def verify_heap: () -> bool
+
+    def alloc_buffer: (
+      ?Integer? size,
+      ?actor_id: Integer,
+      ?runtime: runtime_arg,
+      ?dtype: dtype_arg,
+      ?shape: Array[Integer]?,
+      ?strides: Array[Integer]?
+    ) -> Buffer
+
+    def alloc_bytes: (Integer size, ?actor_id: Integer, ?runtime: runtime_arg) -> Buffer
+    def alloc_float64: (Integer | Array[Integer] count_or_shape, ?actor_id: Integer, ?runtime: runtime_arg) -> Buffer
+    def alloc_int64: (Integer | Array[Integer] count_or_shape, ?actor_id: Integer, ?runtime: runtime_arg) -> Buffer
+
+    def buffer_info: (Integer slot_id) -> BufferDesc
+    def data_pointer: (Integer slot_id, Integer generation) -> _BufferPointer
+    def buffer: (Integer slot_id, Integer generation, ?actor_id: Integer, ?runtime: runtime_arg) -> Buffer
+    def acquire: (Integer slot_id, Integer generation) -> Buffer
+    def release: (
+      Integer slot_id,
+      Integer generation,
+      ?actor_id: Integer,
+      ?runtime: runtime_arg,
+      ?prev_causal_seq: causal_seq_arg
+    ) -> Integer
+
+    def publish: (
+      Buffer | Integer slot_or_buffer,
+      ?Integer? generation,
+      ?actor_id: Integer?,
+      ?runtime: runtime_arg?,
+      ?prev_causal_seq: causal_seq_arg,
+      ?tag: String?,
+      ?meta: Array[Integer]?
+    ) -> PublishReceipt
+
+    def consume_next_with_cursor: (
+      Integer actor_id,
+      ?cursor_arg cursor,
+      ?runtime: runtime_arg
+    ) -> [Event, Integer]
+
+    def consume_next: (
+      Integer actor_id,
+      ?cursor_arg cursor,
+      ?runtime: runtime_arg
+    ) -> Event
+
+    def try_consume_next: (
+      Integer actor_id,
+      ?cursor_arg cursor,
+      ?runtime: runtime_arg
+    ) -> Event?
+
+    def verify_crc: (Integer slot_id, Integer generation, ?Integer? expected_crc) -> bool
+
+    def log_event: (
+      ?actor_id: Integer,
+      ?runtime: runtime_arg,
+      ?op: op_arg,
+      ?slot_id: Integer,
+      ?generation: Integer,
+      ?prev_causal_seq: causal_seq_arg,
+      ?tag: String?,
+      ?meta: Array[Integer]?
+    ) -> PublishReceipt
+
+    def event_count: () -> Integer
+    def read_event: (Integer seq) -> Event
+    def export_trace: (String path) -> String
+    def verify_arena: (?raise_on_error: bool) -> VerifyReport
+  end
+
+  class Replayer
+    attr_reader path: String
+
+    def self.open: (String path) -> Replayer
+    def self.verify_file: (String path, ?raise_on_error: bool) -> VerifyReport
+    def self.replay_file: (String path, ?raise_on_error: bool) -> ReplayResult
+
+    def initialize: (String path) -> void
+    def verify: (?raise_on_error: bool) -> VerifyReport
+    def replay: (?raise_on_error: bool) -> ReplayResult
+  end
+
+  def self.library_path: () -> String
+  def self.load_library!: (?String? path) -> String
+  def self.loaded?: () -> bool
+  def self.unlink: (String name, ?missing_ok: bool) -> bool
+  def self.verify_trace_file: (String path, ?raise_on_error: bool) -> VerifyReport
+  def self.replay_trace_file: (String path, ?raise_on_error: bool) -> ReplayResult
+  def self.crc32c: (String | _BufferPointer data, ?Integer? length) -> Integer
+  def self.prng_next: (Integer state) -> [Integer, Integer]
+  def self.strerror: (Integer status) -> String
+end
