@@ -1,0 +1,98 @@
+# RBS type signatures for PolyDet::TypedView and PolyDet::StructView.
+
+module PolyDet
+  class TypedView
+    include Enumerable[Integer | Float]
+
+    type dtype_sym = :uint8 | :int32 | :int64 | :float32 | :float64
+    type elem_val = Integer | Float
+
+    attr_reader buffer: Buffer
+    attr_reader pointer: _BufferPointer
+    attr_reader dtype: dtype_sym
+    attr_reader dtype_id: Integer
+    attr_reader elem_size: Integer
+    attr_reader pack_format: String
+    attr_reader shape: Array[Integer]
+    attr_reader strides: Array[Integer]
+    attr_reader ndim: Integer
+    attr_reader length: Integer
+    attr_reader byte_size: Integer
+
+    alias size length
+
+    def initialize: (
+      Buffer buffer,
+      ?dtype: dtype_arg?,
+      ?shape: Array[Integer]?,
+      ?strides: Array[Integer]?
+    ) -> void
+
+    def empty?: () -> bool
+    def contiguous?: () -> bool
+
+    def count: () -> Integer
+             | (untyped item) -> Integer
+             | () { (elem_val) -> boolish } -> Integer
+
+    def []: (Integer idx) -> elem_val
+    def []=: (Integer idx, elem_val val) -> elem_val
+    def at: (*Integer coords) -> elem_val
+    def set: (*Integer coords, elem_val val) -> elem_val
+
+    def each: () { (elem_val) -> void } -> self
+            | () -> Enumerator[elem_val, self]
+
+    def each_chunk: (?Integer chunk_elems) { (Array[elem_val]) -> void } -> self
+                  | (?Integer chunk_elems) -> Enumerator[Array[elem_val], self]
+
+    def fill!: (elem_val val) -> self
+    def sum_f64: () -> Float
+    def dot: (TypedView other) -> Float
+    def inspect: () -> String
+  end
+
+  class StructView
+    type field_name = Symbol | String
+    type field_type = :u64 | :i64 | :f64 | :str
+    type field_value = Integer | Float | String
+    type schema_spec = Hash[field_name, untyped] | Array[untyped]
+
+    class Field
+      attr_reader name: Symbol
+      attr_reader type: field_type
+      attr_reader offset: Integer
+      attr_reader size: Integer
+      attr_reader pack_format: String
+      attr_reader unpack_format: String
+
+      def initialize: (
+        ?name: Symbol,
+        ?type: field_type,
+        ?offset: Integer,
+        ?size: Integer,
+        ?pack_format: String,
+        ?unpack_format: String
+      ) -> void
+    end
+
+    attr_reader pointer: _BufferPointer
+    attr_reader record_count: Integer
+    attr_reader record_size: Integer
+    attr_reader field_names: Array[Symbol]
+    attr_reader schema: Hash[Symbol, Field]
+
+    def initialize: (
+      _BufferPointer | Buffer pointer,
+      schema_spec schema,
+      ?record_count: Integer?,
+      ?record_size: Integer?,
+      ?align: bool
+    ) -> void
+
+    def offset_of: (field_name name) -> Integer
+    def field: (Integer index, field_name name) -> field_value
+    def set_field: (Integer index, field_name name, field_value value) -> field_value
+    def inspect: () -> String
+  end
+end

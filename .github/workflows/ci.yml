@@ -21,13 +21,16 @@ jobs:
           python3 -m pip install --upgrade pip
           python3 -m pip install "cffi>=1.15.0" "numpy>=1.22.0"
 
-      - name: Build C11 library and run unit + ASan/UBSan tests
-        run: make all test test-asan
+      - name: Build C11 library and run unit, v2, adversarial, and ASan/UBSan tests
+        run: make clean && make all test test-asan test-v2 test-v2-asan
 
-      - name: Run Python CFFI + NumPy test suite
-        run: PYTHONPATH=python python3 -m unittest discover -s python/tests -v
+      - name: Run Python CFFI, Interop, Pipeline, Notify, and ABI Parity test suites
+        run: |
+          PYTHONPATH=python python3 tools/abi_check.py
+          PYTHONPATH=python python3 -m unittest discover -s tests -p 'test_*.py' -v
+          PYTHONPATH=python python3 -m unittest discover -s python/tests -p 'test_*.py' -v
 
-      - name: Validate RBS signatures and run Ruby Fiddle Minitest suite
+      - name: Validate RBS signatures and run Ruby Fiddle + TypedView Minitest suites
         run: |
           RBS_BIN=$(command -v rbs3.0 || command -v rbs || true)
           if [ -z "$RBS_BIN" ]; then
@@ -35,10 +38,14 @@ jobs:
             RBS_BIN=$(command -v rbs)
           fi
           "$RBS_BIN" -I ruby/sig parse ruby/sig/polydet.rbs
+          "$RBS_BIN" -I ruby/sig parse ruby/sig/typed_view.rbs
           "$RBS_BIN" -I ruby/sig validate --silent
           ruby -w -Iruby/lib ruby/test/test_polydet.rb -v
+          ruby -w -Iruby/lib ruby/test/test_typed_view.rb -v
+          ruby -w -Iruby/lib ruby/test/test_notify_rb.rb -v
 
-      - name: Run cross-runtime Python <-> Ruby integration tests and benchmark
+      - name: Run cross-runtime Python <-> Ruby integration tests and benchmarks
         run: |
           PYTHONPATH=python python3 -m unittest discover -s integration -p 'test_*.py' -v
           PYTHONPATH=python python3 integration/benchmark.py
+          PYTHONPATH=python python3 integration/bench_vs_baselines.py

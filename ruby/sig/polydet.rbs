@@ -11,6 +11,9 @@ module PolyDet
   MAX_ACTORS: Integer
   MAX_SLOTS: Integer
   MIN_RING_CAP: Integer
+  CRC_PAGE_SIZE: Integer
+  FAST_RING_MAGIC: Integer
+  FAST_RING_MIN_CAP: Integer
 
   PD_MAGIC: Integer
   PD_TRACE_MAGIC: Integer
@@ -20,6 +23,9 @@ module PolyDet
   PD_MAX_ACTORS: Integer
   PD_MAX_SLOTS: Integer
   PD_MIN_RING_CAP: Integer
+  PD_CRC_PAGE_SIZE: Integer
+  PD_FAST_RING_MAGIC: Integer
+  PD_FAST_RING_MIN_CAP: Integer
 
   PD_OK: Integer
   PD_ERR_INVALID: Integer
@@ -547,6 +553,59 @@ module PolyDet
     def verify_arena: (?raise_on_error: bool) -> VerifyReport
   end
 
+  class FastMsg
+    attr_reader slot_id: Integer
+    attr_reader generation: Integer
+    attr_reader seq: Integer
+    attr_reader meta: Integer
+
+    def initialize: (slot_id: Integer, generation: Integer, ?seq: Integer, ?meta: Integer) -> void
+    def to_h: () -> Hash[Symbol, Integer]
+    def ==: (untyped other) -> bool
+  end
+
+  class PageCRC
+    attr_reader nbytes: Integer
+    attr_reader page_count: Integer
+    attr_reader root_crc: Integer
+
+    def initialize: (_BufferPointer | Buffer target) -> void
+    def compute: () -> Integer
+    def update_range: (Integer dirty_off, Integer dirty_len) -> Integer
+    def verify: (?raise_on_error: bool) -> bool
+    def first_bad_page: () -> Integer
+    def page_crcs: () -> Array[Integer]
+  end
+
+  class FastRing
+    def self.bytes_for: (Integer capacity) -> Integer
+    def self.init: (_BufferPointer | Buffer backing, Integer capacity) -> FastRing
+                 | [T] (_BufferPointer | Buffer backing, Integer capacity) { (FastRing) -> T } -> T
+    def self.attach: (_BufferPointer | Buffer backing) -> FastRing
+                   | [T] (_BufferPointer | Buffer backing) { (FastRing) -> T } -> T
+
+    def pointer: () -> _BufferPointer
+    def closed?: () -> bool
+    def close: () -> nil
+    def push: (Integer | FastMsg slot_or_msg, ?Integer generation, ?seq: Integer, ?meta: Integer) -> nil
+    def try_push: (Integer | FastMsg slot_or_msg, ?Integer generation, ?seq: Integer, ?meta: Integer) -> bool
+    def pop: () -> FastMsg
+    def try_pop: () -> FastMsg?
+  end
+
+  class Notifier
+    def self.create: () -> Notifier
+                   | [T] () { (Notifier) -> T } -> T
+    def self.from_fd: (Integer fd) -> Notifier
+                    | [T] (Integer fd) { (Notifier) -> T } -> T
+
+    def closed?: () -> bool
+    def fd: () -> Integer
+    def wake: (FastRing ring) -> nil
+    def wait: (FastRing ring, ?timeout_ms: Integer) -> bool
+    def close: () -> nil
+  end
+
   class Replayer
     attr_reader path: String
 
@@ -566,6 +625,8 @@ module PolyDet
   def self.verify_trace_file: (String path, ?raise_on_error: bool) -> VerifyReport
   def self.replay_trace_file: (String path, ?raise_on_error: bool) -> ReplayResult
   def self.crc32c: (String | _BufferPointer data, ?Integer? length) -> Integer
+  def self.crc32c_fast: (String | _BufferPointer data, ?Integer? length) -> Integer
+  def self.page_crc_count: (Integer length) -> Integer
   def self.prng_next: (Integer state) -> [Integer, Integer]
   def self.strerror: (Integer status) -> String
 end

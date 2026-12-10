@@ -69,21 +69,28 @@ Requirements: `gcc`, `make`, `python3` (>= 3.10) with `cffi` & `numpy`, and `rub
 git clone https://github.com/Shadow-Blades/polydet.git
 cd polydet
 
-# Build libpolydet.so and run C11 tests (standard -O2 and ASan + UBSan)
-make all test test-asan
+# Build libpolydet.so and run C11 tests (standard -O2, fast CRC/notify, adversarial, and ASan + UBSan)
+make all test-all
 
-# Run Python CFFI + NumPy unit tests
-PYTHONPATH=python python3 -m unittest discover -s python/tests -v
+# Verify 100% ABI parity across C headers, Python CFFI, Ruby Fiddle, and RBS
+PYTHONPATH=python python3 tools/abi_check.py
+PYTHONPATH=python python3 -m unittest discover -s tests -p 'test_abi_parity.py' -v
 
-# Validate RBS type signatures (uses `rbs3.0` on Ubuntu 22.04 if `rbs` is not symlinked) and run Ruby Fiddle Minitest suite
+# Run Python CFFI + NumPy, DLPack/Arrow, RequestPipeline, and FastRing unit tests
+PYTHONPATH=python python3 -m unittest discover -s python/tests -p 'test_*.py' -v
+
+# Validate RBS type signatures (uses `rbs3.0` on Ubuntu 22.04 if `rbs` is not symlinked) and run Ruby Fiddle + TypedView Minitest suites
 RBS_BIN=$(command -v rbs3.0 || command -v rbs)
-"$RBS_BIN" -I ruby/sig parse ruby/sig/polydet.rbs
+"$RBS_BIN" -I ruby/sig parse ruby/sig/polydet.rbs ruby/sig/typed_view.rbs
 "$RBS_BIN" -I ruby/sig validate --silent
 ruby -w -Iruby/lib ruby/test/test_polydet.rb -v
+ruby -w -Iruby/lib ruby/test/test_typed_view.rb -v
+ruby -w -Iruby/lib ruby/test/test_notify_rb.rb -v
 
-# Run cross-process Python <-> Ruby integration suite & benchmark
+# Run cross-process Python <-> Ruby integration suite & baseline IPC benchmarks
 PYTHONPATH=python python3 -m unittest discover -s integration -p 'test_*.py' -v
 PYTHONPATH=python python3 integration/benchmark.py
+PYTHONPATH=python python3 integration/bench_vs_baselines.py
 ```
 
 ### 2. Python Producer (Zero-Copy NumPy View)
@@ -195,25 +202,36 @@ raise "mismatch" unless replay.ok? && replay.final_state_hash == report.final_st
 
 ## Verified Test & Benchmark Results
 
-All suites passed on Linux `x86_64` (runtime-dispatched SSE4.2 hardware CRC32C with portable slicing-by-8 C11 fallback):
+All suites passed on Linux `x86_64` (3-lane SSE4.2 + PCLMULQDQ hardware CRC32C, 4 KiB page-granular CRC tracking, wait-free SPSC `eventfd` ring, and portable slicing-by-8 C11 fallback):
 
-* **C11 Core (`make test` & `make test-asan`):** `10/10` test groups passed (`crc32c & prng`, `arena lifecycle & name resolution`, `heap coalescing & C-contiguous strides`, `refcounting & stale generation ABA`, `multi-process fork() IPC & robust mutex`, `CRC32C bit-flip corruption detection`, `ring wraparound & overflow`, `deterministic replay & trace tampering detection`, `edge cases & multi-thread contention`, and `hardened validation, release atomicity & EOWNERDEAD check`), zero ASan/UBSan/leak errors.
-* **Python (`python/tests/test_polydet.py`):** `18/18` `unittest` cases passed.
-* **Ruby (`ruby/test/test_polydet.rb` + `ruby/sig/polydet.rbs`):** `14 runs, 192 assertions, 0 failures, 0 errors, 0 skips` under `ruby -w`, plus clean `rbs3.0` parse and validate.
-* **Cross-Runtime Integration (`integration/test_cross_runtime.py`):** `4/4` tests passed (Python → Ruby → Python zero-copy `(64, 64)` `float64` tensor pipeline, 100-round concurrent Python ↔ Ruby ping-pong, cross-runtime CRC/ABA/causal/`ev.reserved`/forged `BUF_RELEASE` fault detection, and `< 128 MiB` cross-process memory footprint check — observed `83.14 MiB` combined = `16.00 MiB` shm + `67.14 MiB` RSS).
+* **C11 Core & ASan/UBSan (`make test-all`):**
+  * `test_c_core` / `test_c_core_asan`: `10/10` test groups passed, zero ASan/UBSan/leak errors.
+  * `test_crc_fast` / `test_crc_fast_asan`: `21.1 GiB/s` `pd_crc32c_fast` (`16 MiB`) and `0.852 us` 4 KiB incremental page update (`pd_page_crc_update_range`, ~`890x` vs full 16 MiB rehash).
+  * `test_notify` / `test_notify_asan`: `11.56 M msg/s` 1M-message SPSC ring stress (`cap=128`) and `P50 = 4.32 us` cross-process `fork + mmap + eventfd` roundtrip latency.
+  * `test_adversarial_c` / `test_adversarial_c_asan`: `24` randomized `SIGKILL` crash-recovery rounds (0 deadlocks), `670` `.pdtr` binary header/event mutations rejected cleanly, `4,096`-slot coalescing, and `10,000+` ring wraparound events.
+* **Cross-Runtime ABI Parity (`tools/abi_check.py` + `tests/test_abi_parity.py`):** `11` constants, `5` enums (`33` members), `5` structs (`49` fields), and `41` `PD_API` symbols verified against `gcc` `sizeof`/`offsetof` (`17/17` unit tests passed).
+* **Python (`python/tests/`):** `41/41` `unittest` cases passed across `test_polydet.py` (`18`), DLPack + Arrow C Data `test_interop.py` (`10`), multi-process `RequestPipeline` `test_pipeline.py` (`9`), and `FastRing`/`Notifier`/`PageCRCTracker` `test_notify_py.py` (`4`).
+* **Ruby (`ruby/test/` + `ruby/sig/`):** `14` core runs (`192` assertions), `9` zero-alloc `TypedView`/`StructView` runs (`367` assertions, `0` scalar heap allocations vs boxed array reads), and `3` `FastRing`/`Notifier`/`PageCRC` runs (`64` assertions) passed under `ruby -w`, plus clean `rbs3.0` parse and validate.
+* **Cross-Runtime Integration (`integration/test_cross_runtime.py`):** `4/4` tests passed (`84.83 MiB` combined `16 MiB` shm + `68.83 MiB` RSS, `< 128 MiB`).
 
-### Benchmark (`integration/benchmark.py`)
+### Cross-Process IPC & PolyDet Benchmarks (`integration/benchmark.py` & `integration/bench_vs_baselines.py`)
 
-Measured on `x86_64` with `/dev/shm` temporary arenas (`24.00 MiB` shm + `38.84 MiB` RSS = `62.84 MiB` peak Python+Ruby footprint):
+Measured on `x86_64` with `/dev/shm` temporary arenas (`integration/benchmark.py` peaked at `24.00 MiB` shm + `39.62 MiB` RSS = `63.62 MiB`):
 
-| Workload | Iterations | Mean (us) | P50 (us) | P95 (us) | P99 (us) | Ops/s | Throughput |
+| Workload (`integration/benchmark.py`) | Iterations | Mean (us) | P50 (us) | P95 (us) | P99 (us) | Ops/s | Throughput |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `4 KiB` intra-arena cycle | 400 | 537.26 | 519.38 | 605.06 | 860.03 | 1861.3 | 7.27 MiB/s |
-| `64 KiB` intra-arena cycle | 200 | 576.38 | 539.04 | 683.60 | 1404.50 | 1735.0 | 108.44 MiB/s |
-| `1 MiB` intra-arena cycle | 60 | 803.89 | 787.10 | 864.98 | 954.10 | 1244.0 | 1243.96 MiB/s |
-| `16 MiB` intra-arena cycle | 12 | 6862.92 | 6382.74 | 9276.63 | 10239.57 | 145.7 | 2331.37 MiB/s |
-| `Py->Rb 1MiB ptr` (`Fiddle::Pointer`) | 20 | 1441.66 | 1126.57 | 2206.29 | 2291.08 | 693.6 | 693.65 MiB/s |
-| `Py->Rb 1MiB f64[]` (`read_float64_array`) | 20 | 2603.60 | 2539.97 | 3660.61 | 4408.36 | 384.1 | 384.08 MiB/s |
+| `4 KiB` intra-arena cycle | 400 | 521.57 | 518.00 | 535.49 | 592.01 | 1917.3 | 7.49 MiB/s |
+| `64 KiB` intra-arena cycle | 200 | 526.37 | 520.18 | 545.87 | 598.97 | 1899.8 | 118.74 MiB/s |
+| `1 MiB` intra-arena cycle | 60 | 638.64 | 630.64 | 691.22 | 730.49 | 1565.8 | 1565.82 MiB/s |
+| `16 MiB` intra-arena cycle | 12 | 3423.29 | 3297.46 | 4000.03 | 4039.78 | 292.1 | 4673.87 MiB/s |
+| `Py->Rb 1MiB ptr` (`Fiddle::Pointer`) | 20 | 723.05 | 720.77 | 746.30 | 759.09 | 1383.0 | 1383.04 MiB/s |
+| `Py->Rb 1MiB f64[]` (`read_float64_array`) | 20 | 2252.26 | 2160.44 | 3356.96 | 3469.11 | 444.0 | 444.00 MiB/s |
+
+Selected A/B cross-process baselines (`integration/bench_vs_baselines.py`, 2 forked OS processes verifying full `float64` sum every round):
+
+* **4 KiB (`300` iters):** `PolyDet (FastRing)` hit **`16.64 us` P50** (`0.9 KiB` PyAlloc/it) vs `30.11 us` `MP Pipe`, `117.94 us` `Localhost HTTP`, and `268.76 us` `UnixSock + JSON` (`16.15x` speedup over JSON, `14.0x` over polling `PolyDet (Prealloc)` at `233.78 us`).
+* **1 MiB:** `PolyDet (FastRing)` hit **`45.66 us` P50** (`18,974.55 MiB/s`, `4.37x` faster than `UnixSock + Raw` at `199.30 us`, `1,560.12x` faster than JSON, `0.8 KiB` PyAlloc/it).
+* **16 MiB:** `PolyDet (FastRing)` hit **`1,172.66 us` P50** (`13,326.21 MiB/s`, `4.11x` faster than `UnixSock + Raw` at `4,818.90 us`, `978.64x` faster than JSON, `137.1 MiB` RSS / `0.8 KiB` PyAlloc/it vs `428.6 MiB` RSS / `281.79 MiB` PyAlloc/it for JSON).
 
 ---
 
@@ -221,27 +239,37 @@ Measured on `x86_64` with `/dev/shm` temporary arenas (`24.00 MiB` shm + `38.84 
 
 ```text
 polydet/
-├── .github/workflows/ci.yml      # GitHub Actions CI (C11, ASan/UBSan, Python, Ruby, integration)
-├── include/polydet.h             # Canonical C11 ABI header
+├── .github/workflows/ci.yml           # GitHub Actions CI (C11, v2/adversarial, ASan/UBSan, ABI, Python, Ruby, integration)
+├── include/
+│   ├── polydet.h                      # Canonical C11 core arena & causal ring ABI
+│   ├── polydet_crc.h                  # Fast 3-lane CRC32C & 4 KiB page CRC ABI
+│   └── polydet_notify.h               # Wait-free cache-line SPSC ring & Linux eventfd ABI
 ├── src/
-│   ├── polydet_internal.h        # Internal structs, robust mutex, SplitMix64 state hash
-│   ├── arena.c                   # Arena lifecycle & 64B coalescing allocator
-│   ├── ring.c                    # Causal event ring & live CRC verification
-│   ├── replay.c                  # Runtime-dispatched CRC32C (SSE4.2 / slicing-by-8), .pdtr export, verify & replay
-│   └── tests/test_c_core.c       # C11 + ASan/UBSan test suite
+│   ├── polydet_internal.h             # Internal structs, robust mutex, SplitMix64 state hash
+│   ├── arena.c                        # Arena lifecycle & 64B coalescing allocator
+│   ├── ring.c                         # Causal event ring & live CRC verification
+│   ├── replay.c                       # .pdtr trace export, verify & replay (uses pd_crc32c_fast)
+│   ├── crc_fast.c                     # Runtime CPUID 3-lane SSE4.2+PCLMULQDQ CRC32C & page CRCs
+│   ├── notify.c                       # Lock-free SPSC fast ring & Dekker-fenced eventfd notifier
+│   └── tests/                         # test_c_core.c, test_crc_fast.c, test_notify.c, test_adversarial_c.c
 ├── python/
 │   ├── pyproject.toml
-│   ├── polydet/                  # CFFI + NumPy zero-copy package
-│   └── tests/test_polydet.py
+│   ├── polydet/                       # CFFI + NumPy, DLPack/Arrow (interop.py), FastRing/Notifier (notify.py), RequestPipeline (pipeline.py)
+│   └── tests/                         # test_polydet.py, test_interop.py, test_notify_py.py, test_pipeline.py
 ├── ruby/
-│   ├── lib/                      # Ruby 3.0+ Fiddle bindings
-│   ├── sig/polydet.rbs           # RBS type signatures
-│   └── test/test_polydet.rb
+│   ├── lib/                           # Ruby 3.0+ Fiddle bindings (polydet.rb, polydet/typed_view.rb)
+│   ├── sig/                           # RBS signatures (polydet.rbs, typed_view.rbs)
+│   └── test/                          # test_polydet.rb, test_typed_view.rb, test_notify_rb.rb
+├── tools/
+│   └── abi_check.py                   # Automated C/GCC/Python CFFI/Ruby Fiddle/RBS ABI parity checker
+├── tests/
+│   └── test_abi_parity.py             # Negative + positive ABI drift tests
 ├── integration/
-│   ├── test_cross_runtime.py     # Python <-> Ruby zero-copy & fault-injection suite
-│   └── benchmark.py              # Throughput & cross-process handoff benchmark
+│   ├── test_cross_runtime.py          # Python <-> Ruby zero-copy & fault-injection suite
+│   ├── benchmark.py                   # Throughput & cross-process handoff benchmark
+│   └── bench_vs_baselines.py          # Cross-process A/B IPC benchmark vs JSON, HTTP, Pipe, Raw sockets
 ├── Makefile
-└── LICENSE                       # MIT License
+└── LICENSE                            # MIT License
 ```
 
 ---

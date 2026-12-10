@@ -15,6 +15,9 @@ module PolyDet
   MAX_ACTORS = 64
   MAX_SLOTS = 4096
   MIN_RING_CAP = 64
+  CRC_PAGE_SIZE = 4096
+  FAST_RING_MAGIC = 0x50444652
+  FAST_RING_MIN_CAP = 16
 
   # C `pd_status_t` status codes.
   module Status
@@ -181,6 +184,9 @@ module PolyDet
   PD_MAX_ACTORS = MAX_ACTORS
   PD_MAX_SLOTS = MAX_SLOTS
   PD_MIN_RING_CAP = MIN_RING_CAP
+  PD_CRC_PAGE_SIZE = CRC_PAGE_SIZE
+  PD_FAST_RING_MAGIC = FAST_RING_MAGIC
+  PD_FAST_RING_MIN_CAP = FAST_RING_MIN_CAP
 
   PD_OK = Status::OK
   PD_ERR_INVALID = Status::ERR_INVALID
@@ -265,6 +271,8 @@ module PolyDet
 
     UINT32_MAX = (1 << 32) - 1
     UINT64_MAX = (1 << 64) - 1
+    INT32_MIN = -(1 << 31)
+    INT32_MAX = (1 << 31) - 1
     INT64_MIN = -(1 << 63)
     INT64_MAX = (1 << 63) - 1
     DEFAULT_LIB_PATH = File.expand_path("../../build/libpolydet.so", __dir__).freeze
@@ -332,6 +340,14 @@ module PolyDet
       "int32_t status",
       "uint32_t first_bad_index",
       "char message[128]"
+    ])
+
+    # 24 bytes: matches `pd_fast_msg_t` in include/polydet_notify.h
+    FastMsgStruct = struct([
+      "uint32_t slot_id",
+      "uint32_t generation",
+      "uint64_t seq",
+      "uint64_t meta"
     ])
 
     class << self
@@ -408,6 +424,26 @@ module PolyDet
         extern "uint32_t pd_crc32c(const void* data, uint64_t len)"
         extern "uint64_t pd_prng_next(uint64_t* state)"
         extern "const char* pd_strerror(int32_t err)"
+
+        # Fast SIMD/PCLMUL CRC32C and 4 KiB page-granular CRC tracking
+        extern "uint32_t pd_crc32c_fast(const void* data, uint64_t len)"
+        extern "uint64_t pd_page_crc_count(uint64_t len)"
+        extern "int32_t pd_page_crc_compute(const void* data, uint64_t len, uint32_t* out_page_crcs, uint64_t max_pages, uint32_t* out_root_crc)"
+        extern "int32_t pd_page_crc_update_range(const void* data, uint64_t len, uint64_t dirty_off, uint64_t dirty_len, uint32_t* page_crcs, uint64_t max_pages, uint32_t* out_root_crc)"
+        extern "int32_t pd_page_crc_verify(const void* data, uint64_t len, const uint32_t* expected_page_crcs, uint64_t max_pages, uint64_t* out_first_bad_page)"
+
+        # Wait-free cache-line-aligned SPSC ring and eventfd notifier
+        extern "uint64_t pd_fast_ring_bytes(uint32_t capacity)"
+        extern "pd_fast_ring_t* pd_fast_ring_init(void* mem, uint64_t bytes, uint32_t capacity)"
+        extern "pd_fast_ring_t* pd_fast_ring_attach(void* mem, uint64_t bytes)"
+        extern "int32_t pd_fast_ring_push(pd_fast_ring_t* ring, const pd_fast_msg_t* msg)"
+        extern "int32_t pd_fast_ring_pop(pd_fast_ring_t* ring, pd_fast_msg_t* out_msg)"
+        extern "pd_notifier_t* pd_notifier_create(void)"
+        extern "pd_notifier_t* pd_notifier_from_fd(int fd)"
+        extern "int pd_notifier_fd(const pd_notifier_t* notifier)"
+        extern "int32_t pd_notifier_wake(pd_notifier_t* notifier, pd_fast_ring_t* ring)"
+        extern "int32_t pd_notifier_wait(pd_notifier_t* notifier, pd_fast_ring_t* ring, int timeout_ms)"
+        extern "void pd_notifier_close(pd_notifier_t* notifier)"
       end
 
       def strerror(status)
@@ -437,6 +473,13 @@ module PolyDet
       def validate_u64!(value, name)
         v = Integer(value)
         raise ArgumentError, "#{name} out of uint64 range: #{v}" if v < 0 || v > UINT64_MAX
+
+        v
+      end
+
+      def validate_i32!(value, name)
+        v = Integer(value)
+        raise ArgumentError, "#{name} out of int32 range: #{v}" if v < INT32_MIN || v > INT32_MAX
 
         v
       end
@@ -1678,6 +1721,331 @@ module PolyDet
     end
   end
 
+  # Immutable 24-byte lock-free SPSC notification message (`pd_fast_msg_t`).
+  class FastMsg
+    attr_reader :slot_id, :generation, :seq, :meta
+
+    def self.from_struct(st)
+      new(
+        slot_id: st.slot_id,
+        generation: st.generation,
+        seq: st.seq,
+        meta: st.meta
+      )
+    end
+
+    def initialize(slot_id:, generation:, seq: 0, meta: 0)
+      @slot_id = Native.validate_u32!(slot_id, :slot_id)
+      @generation = Native.validate_u32!(generation, :generation)
+      @seq = Native.validate_u64!(seq, :seq)
+      @meta = Native.validate_u64!(meta, :meta)
+      freeze
+    end
+
+    def to_h
+      {
+        slot_id: @slot_id,
+        generation: @generation,
+        seq: @seq,
+        meta: @meta
+      }
+    end
+
+    def ==(other)
+      other.is_a?(FastMsg) && to_h == other.to_h
+    end
+  end
+
+  # Incremental 4 KiB page-granular CRC32C tracker (`pd_page_crc_*`).
+  class PageCRC
+    attr_reader :nbytes, :page_count, :root_crc
+
+    def initialize(target)
+      Native.ensure_loaded!
+      ptr = target.is_a?(Buffer) ? target.pointer : target
+      unless ptr.is_a?(Fiddle::Pointer)
+        raise TypeError, "PageCRC requires a Fiddle::Pointer or PolyDet::Buffer, got #{target.class}"
+      end
+      raise ArgumentError, "pointer must not be null" if ptr.null?
+
+      @owner = target
+      @ptr = ptr
+      @nbytes = ptr.size
+      @page_count = Native.pd_page_crc_count(@nbytes)
+      @pages_ptr = @page_count > 0 ? Fiddle::Pointer.malloc(@page_count * 4, Fiddle::RUBY_FREE) : nil
+      @root_ptr = Fiddle::Pointer.malloc(4, Fiddle::RUBY_FREE)
+      @bad_page_ptr = Fiddle::Pointer.malloc(8, Fiddle::RUBY_FREE)
+      @root_crc = 0
+    end
+
+    def compute
+      rc = Native.pd_page_crc_compute(@ptr, @nbytes, @pages_ptr, @page_count, @root_ptr)
+      Native.check_status!(rc, "pd_page_crc_compute")
+      @root_crc = @root_ptr[0, 4].unpack1("L<")
+    end
+
+    def update_range(dirty_off, dirty_len)
+      off = Native.validate_u64!(dirty_off, :dirty_off)
+      len = Native.validate_u64!(dirty_len, :dirty_len)
+      rc = Native.pd_page_crc_update_range(@ptr, @nbytes, off, len, @pages_ptr, @page_count, @root_ptr)
+      Native.check_status!(rc, "pd_page_crc_update_range")
+      @root_crc = @root_ptr[0, 4].unpack1("L<")
+    end
+
+    def verify(raise_on_error: true)
+      @bad_page_ptr[0, 8] = [0].pack("Q<")
+      rc = Native.pd_page_crc_verify(@ptr, @nbytes, @pages_ptr, @page_count, @bad_page_ptr)
+      return true if rc == Status::OK
+
+      if rc == Status::ERR_CORRUPT
+        if raise_on_error
+          bad_page = @bad_page_ptr[0, 8].unpack1("Q<")
+          raise CorruptDataError.new("page CRC mismatch at page #{bad_page}", rc)
+        end
+        return false
+      end
+
+      Native.check_status!(rc, "pd_page_crc_verify")
+      false
+    end
+
+    def first_bad_page
+      @bad_page_ptr[0, 8].unpack1("Q<")
+    end
+
+    def page_crcs
+      return [] if @page_count.zero? || @pages_ptr.nil?
+
+      @pages_ptr[0, @page_count * 4].unpack("L<#{@page_count}")
+    end
+  end
+
+  # Wait-free cache-line-aligned SPSC ring (`pd_fast_ring_t`).
+  class FastRing
+    def self.bytes_for(capacity)
+      Native.ensure_loaded!
+      cap = Native.validate_u32!(capacity, :capacity)
+      bytes = Native.pd_fast_ring_bytes(cap)
+      if bytes.zero?
+        raise InvalidError.new(
+          "invalid FastRing capacity #{cap} (must be power of two >= #{FAST_RING_MIN_CAP})",
+          Status::ERR_INVALID
+        )
+      end
+      bytes
+    end
+
+    def self.init(backing, capacity)
+      ring = new(backing, capacity: capacity, attach: false)
+      return ring unless block_given?
+
+      begin
+        yield ring
+      ensure
+        ring.close
+      end
+    end
+
+    def self.attach(backing)
+      ring = new(backing, attach: true)
+      return ring unless block_given?
+
+      begin
+        yield ring
+      ensure
+        ring.close
+      end
+    end
+
+    def initialize(backing, capacity: nil, attach: false)
+      Native.ensure_loaded!
+      ptr = backing.is_a?(Buffer) ? backing.pointer : backing
+      unless ptr.is_a?(Fiddle::Pointer)
+        raise TypeError, "FastRing requires a Fiddle::Pointer or PolyDet::Buffer, got #{backing.class}"
+      end
+      raise ArgumentError, "pointer must not be null" if ptr.null?
+
+      @backing = backing
+      ring_ptr = if attach
+        Native.pd_fast_ring_attach(ptr, ptr.size)
+      else
+        cap = Native.validate_u32!(capacity, :capacity)
+        Native.pd_fast_ring_init(ptr, ptr.size, cap)
+      end
+
+      if ring_ptr.nil? || ring_ptr.null?
+        op = attach ? "pd_fast_ring_attach" : "pd_fast_ring_init"
+        raise InvalidError.new("#{op} failed (check 64-byte alignment, size, or capacity)", Status::ERR_INVALID)
+      end
+
+      @ring_ptr = ring_ptr
+      @tx_st = Native::FastMsgStruct.malloc(Fiddle::RUBY_FREE)
+      @rx_st = Native::FastMsgStruct.malloc(Fiddle::RUBY_FREE)
+    end
+
+    def pointer
+      raise InvalidError.new("FastRing is closed", Status::ERR_INVALID) if closed?
+
+      @ring_ptr
+    end
+
+    def closed?
+      @ring_ptr.nil? || @ring_ptr.null?
+    end
+
+    def close
+      @ring_ptr = nil
+      @backing = nil
+      nil
+    end
+
+    def push(slot_or_msg, generation = 0, seq: 0, meta: 0)
+      return nil if try_push(slot_or_msg, generation, seq: seq, meta: meta)
+
+      Native.check_status!(Status::ERR_OVERFLOW, "pd_fast_ring_push")
+    end
+
+    def try_push(slot_or_msg, generation = 0, seq: 0, meta: 0)
+      rptr = pointer
+      if slot_or_msg.is_a?(FastMsg)
+        @tx_st.slot_id = slot_or_msg.slot_id
+        @tx_st.generation = slot_or_msg.generation
+        @tx_st.seq = slot_or_msg.seq
+        @tx_st.meta = slot_or_msg.meta
+      else
+        @tx_st.slot_id = Native.validate_u32!(slot_or_msg, :slot_id)
+        @tx_st.generation = Native.validate_u32!(generation, :generation)
+        @tx_st.seq = Native.validate_u64!(seq, :seq)
+        @tx_st.meta = Native.validate_u64!(meta, :meta)
+      end
+
+      rc = Native.pd_fast_ring_push(rptr, @tx_st.to_ptr)
+      return true if rc == Status::OK
+      return false if rc == Status::ERR_OVERFLOW || rc == Status::ERR_BUSY
+
+      Native.check_status!(rc, "pd_fast_ring_push")
+      false
+    end
+
+    def pop
+      msg = try_pop
+      return msg unless msg.nil?
+
+      Native.check_status!(Status::ERR_EMPTY, "pd_fast_ring_pop")
+    end
+
+    def try_pop
+      rptr = pointer
+      rc = Native.pd_fast_ring_pop(rptr, @rx_st.to_ptr)
+      return FastMsg.from_struct(@rx_st) if rc == Status::OK
+      return nil if rc == Status::ERR_EMPTY
+
+      Native.check_status!(rc, "pd_fast_ring_pop")
+      nil
+    end
+  end
+
+  # Coalesced Linux eventfd wake/wait primitive paired with `FastRing`.
+  class Notifier
+    def self.make_finalizer(state)
+      proc do
+        ptr = state[0]
+        if ptr && !ptr.null?
+          state[0] = nil
+          Native.pd_notifier_close(ptr) if Native.loaded?
+        end
+      end
+    end
+
+    def self.create
+      Native.ensure_loaded!
+      ptr = Native.pd_notifier_create
+      raise IoError.new("pd_notifier_create failed", Status::ERR_IO) if ptr.nil? || ptr.null?
+
+      n = new(ptr)
+      return n unless block_given?
+
+      begin
+        yield n
+      ensure
+        n.close
+      end
+    end
+
+    def self.from_fd(fd)
+      Native.ensure_loaded!
+      raw_fd = Native.validate_i32!(fd, :fd)
+      raise InvalidError.new("fd must be non-negative", Status::ERR_INVALID) if raw_fd < 0
+
+      ptr = Native.pd_notifier_from_fd(raw_fd)
+      raise IoError.new("pd_notifier_from_fd(#{raw_fd}) failed", Status::ERR_IO) if ptr.nil? || ptr.null?
+
+      n = new(ptr)
+      return n unless block_given?
+
+      begin
+        yield n
+      ensure
+        n.close
+      end
+    end
+
+    def initialize(ptr)
+      @mutex = Mutex.new
+      @state = [ptr]
+      ObjectSpace.define_finalizer(self, self.class.make_finalizer(@state))
+    end
+
+    def closed?
+      @mutex.synchronize do
+        @state[0].nil? || @state[0].null?
+      end
+    end
+
+    def fd
+      raw_fd = Native.pd_notifier_fd(active_ptr!)
+      raise InvalidError.new("Notifier fd is invalid", Status::ERR_INVALID) if raw_fd < 0
+
+      raw_fd
+    end
+
+    def wake(ring)
+      Native.check_status!(Native.pd_notifier_wake(active_ptr!, ring.pointer), "pd_notifier_wake")
+      nil
+    end
+
+    def wait(ring, timeout_ms: -1)
+      tms = Native.validate_i32!(timeout_ms, :timeout_ms)
+      rc = Native.pd_notifier_wait(active_ptr!, ring.pointer, tms)
+      return true if rc == Status::OK
+      return false if rc == Status::ERR_EMPTY
+
+      Native.check_status!(rc, "pd_notifier_wait")
+      false
+    end
+
+    def close
+      ptr = @mutex.synchronize do
+        p = @state[0]
+        @state[0] = nil
+        p
+      end
+      Native.pd_notifier_close(ptr) if ptr && !ptr.null?
+      nil
+    end
+
+    private
+
+    def active_ptr!
+      @mutex.synchronize do
+        ptr = @state[0]
+        raise InvalidError.new("Notifier is closed", Status::ERR_INVALID) if ptr.nil? || ptr.null?
+
+        ptr
+      end
+    end
+  end
+
   # Trace verification and deterministic replay driver.
   class Replayer
     attr_reader :path
@@ -1773,6 +2141,25 @@ module PolyDet
       Native.pd_crc32c(len.zero? ? nil : bytes, len)
     end
 
+    def crc32c_fast(data, length = nil)
+      Native.ensure_loaded!
+      if data.is_a?(Fiddle::Pointer)
+        len = length.nil? ? data.size : Native.validate_u64!(length, :length)
+        return Native.pd_crc32c_fast(len.zero? ? nil : data, len)
+      end
+
+      bytes = String(data).b
+      len = length.nil? ? bytes.bytesize : Native.validate_u64!(length, :length)
+      raise RangeError, "length #{len} exceeds data bytesize #{bytes.bytesize}" if len > bytes.bytesize
+
+      Native.pd_crc32c_fast(len.zero? ? nil : bytes, len)
+    end
+
+    def page_crc_count(length)
+      Native.ensure_loaded!
+      Native.pd_page_crc_count(Native.validate_u64!(length, :length))
+    end
+
     def prng_next(state)
       Native.ensure_loaded!
       s = Native.validate_u64!(state, :state)
@@ -1800,3 +2187,5 @@ module PolyDet
     # Deferred loading will report exact diagnostics on first native invocation.
   end
 end
+
+require_relative "polydet/typed_view" unless defined?(PolyDet::TYPED_VIEW_LOADED)

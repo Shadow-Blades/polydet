@@ -18,16 +18,22 @@ PD_TAG_LEN = 32
 PD_MAX_ACTORS = 64
 PD_MAX_SLOTS = 4096
 PD_MIN_RING_CAP = 64
+PD_CRC_PAGE_SIZE = 4096
+PD_FAST_RING_MAGIC = 0x50444652
+PD_FAST_RING_MIN_CAP = 16
 
 CDEF = """
-#define PD_MAGIC            0x50444554u
-#define PD_TRACE_MAGIC      0x50445452u
-#define PD_ABI_VERSION      1u
-#define PD_MAX_DIMS         4
-#define PD_TAG_LEN          32
-#define PD_MAX_ACTORS       64
-#define PD_MAX_SLOTS        4096
-#define PD_MIN_RING_CAP     64u
+#define PD_MAGIC             0x50444554u
+#define PD_TRACE_MAGIC       0x50445452u
+#define PD_ABI_VERSION       1u
+#define PD_MAX_DIMS          4
+#define PD_TAG_LEN           32
+#define PD_MAX_ACTORS        64
+#define PD_MAX_SLOTS         4096
+#define PD_MIN_RING_CAP      64u
+#define PD_CRC_PAGE_SIZE     4096ULL
+#define PD_FAST_RING_MAGIC   0x50444652u
+#define PD_FAST_RING_MIN_CAP 16u
 
 typedef enum pd_status {
     PD_OK            =  0,
@@ -228,6 +234,54 @@ int32_t     pd_trace_replay_file(
 uint32_t    pd_crc32c(const void* data, uint64_t len);
 uint64_t    pd_prng_next(uint64_t* state);
 const char* pd_strerror(int32_t err);
+
+typedef struct pd_fast_msg {
+    uint32_t slot_id;
+    uint32_t generation;
+    uint64_t seq;
+    uint64_t meta;
+} pd_fast_msg_t;
+
+typedef struct pd_fast_ring pd_fast_ring_t;
+typedef struct pd_notifier pd_notifier_t;
+
+uint32_t        pd_crc32c_fast(const void* data, uint64_t len);
+uint64_t        pd_page_crc_count(uint64_t len);
+int32_t         pd_page_crc_compute(
+    const void* data,
+    uint64_t len,
+    uint32_t* out_page_crcs,
+    uint64_t max_pages,
+    uint32_t* out_root_crc
+);
+int32_t         pd_page_crc_update_range(
+    const void* data,
+    uint64_t len,
+    uint64_t dirty_off,
+    uint64_t dirty_len,
+    uint32_t* page_crcs,
+    uint64_t max_pages,
+    uint32_t* out_root_crc
+);
+int32_t         pd_page_crc_verify(
+    const void* data,
+    uint64_t len,
+    const uint32_t* expected_page_crcs,
+    uint64_t max_pages,
+    uint64_t* out_first_bad_page
+);
+
+uint64_t        pd_fast_ring_bytes(uint32_t capacity);
+pd_fast_ring_t* pd_fast_ring_init(void* mem, uint64_t bytes, uint32_t capacity);
+pd_fast_ring_t* pd_fast_ring_attach(void* mem, uint64_t bytes);
+int32_t         pd_fast_ring_push(pd_fast_ring_t* ring, const pd_fast_msg_t* msg);
+int32_t         pd_fast_ring_pop(pd_fast_ring_t* ring, pd_fast_msg_t* out_msg);
+pd_notifier_t*  pd_notifier_create(void);
+pd_notifier_t*  pd_notifier_from_fd(int fd);
+int             pd_notifier_fd(const pd_notifier_t* notifier);
+int32_t         pd_notifier_wake(pd_notifier_t* notifier, pd_fast_ring_t* ring);
+int32_t         pd_notifier_wait(pd_notifier_t* notifier, pd_fast_ring_t* ring, int timeout_ms);
+void            pd_notifier_close(pd_notifier_t* notifier);
 """
 
 ffi = FFI()
