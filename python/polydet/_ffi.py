@@ -333,14 +333,23 @@ def default_library_path() -> Path:
     return repo_root / "build" / "libpolydet.so"
 
 
+def package_library_path() -> Path:
+    """Return the packaged `libpolydet.so` path inside the polydet package directory."""
+    return Path(__file__).resolve().parent / "libpolydet.so"
+
+
 def resolve_library_path(explicit_path: str | os.PathLike[str] | None = None) -> Path:
-    """Resolve libpolydet.so search order: explicit_path -> POLYDET_LIB -> <repo_root>/build/libpolydet.so."""
+    """Resolve libpolydet.so search order: explicit_path -> POLYDET_LIB -> package dir -> <repo_root>/build/libpolydet.so."""
     if explicit_path is not None:
         return Path(os.fspath(explicit_path)).expanduser().resolve()
 
     env_val = os.environ.get("POLYDET_LIB", "").strip()
     if env_val:
         return Path(env_val).expanduser().resolve()
+
+    pkg_lib = package_library_path()
+    if pkg_lib.is_file():
+        return pkg_lib
 
     return default_library_path()
 

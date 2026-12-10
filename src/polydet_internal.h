@@ -139,6 +139,11 @@ static inline uint64_t pd_state_hash_step(uint64_t prev_hash, const pd_event_t* 
         memcpy(&word, ev->tag + i * sizeof(uint64_t), sizeof(uint64_t));
         h = pd_hash_combine(h, word);
     }
+    for (size_t i = 0; i < 2; i++) {
+        uint64_t word = 0;
+        memcpy(&word, ev->reserved + i * sizeof(uint64_t), sizeof(uint64_t));
+        h = pd_hash_combine(h, word);
+    }
     return h;
 }
 
@@ -147,35 +152,10 @@ static inline uint32_t pd_next_generation(uint32_t gen) {
     return (next == 0u) ? 1u : next;
 }
 
-/* Process-shared robust mutex lock/unlock helpers */
-static inline int32_t pd_lock(pd_arena_t* arena) {
-    if (!arena || !arena->hdr) {
-        return PD_ERR_INVALID;
-    }
-    int rc = pthread_mutex_lock(&arena->hdr->lock);
-    if (rc == 0) {
-        return PD_OK;
-    }
-    if (rc == EOWNERDEAD) {
-        if (pthread_mutex_consistent(&arena->hdr->lock) != 0) {
-            return PD_ERR_CORRUPT;
-        }
-        return PD_OK;
-    }
-    if (rc == ENOTRECOVERABLE) {
-        return PD_ERR_CORRUPT;
-    }
-    return PD_ERR_IO;
-}
-
-static inline void pd_unlock(pd_arena_t* arena) {
-    if (arena && arena->hdr) {
-        (void)pthread_mutex_unlock(&arena->hdr->lock);
-    }
-}
-
-/* Internal cross-file helpers */
+/* Internal cross-file helpers declared before pd_lock uses pd_verify_heap_locked */
 int32_t pd_arena_validate_hdr(const pd_arena_t* arena);
+int32_t pd_verify_heap_locked(pd_arena_t* arena);
+int32_t pd_ring_validate_append_locked(const pd_arena_t* arena, uint64_t prev_causal_seq);
 int32_t pd_ring_append_locked(
     pd_arena_t* arena,
     uint32_t actor_id,
@@ -191,5 +171,14 @@ int32_t pd_ring_append_locked(
     uint64_t* out_seq,
     uint64_t* out_lamport_ts
 );
+
+/* Process-shared robust mutex lock/unlock helpers */
+int32_t pd_lock(pd_arena_t* arena);
+
+static inline void pd_unlock(pd_arena_t* arena) {
+    if (arena && arena->hdr) {
+        (void)pthread_mutex_unlock(&arena->hdr->lock);
+    }
+}
 
 #endif /* POLYDET_INTERNAL_H */

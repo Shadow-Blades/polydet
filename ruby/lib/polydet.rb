@@ -265,6 +265,8 @@ module PolyDet
 
     UINT32_MAX = (1 << 32) - 1
     UINT64_MAX = (1 << 64) - 1
+    INT64_MIN = -(1 << 63)
+    INT64_MAX = (1 << 63) - 1
     DEFAULT_LIB_PATH = File.expand_path("../../build/libpolydet.so", __dir__).freeze
 
     @load_mutex = Mutex.new
@@ -439,6 +441,24 @@ module PolyDet
         v
       end
 
+      def validate_i64!(value, name)
+        v = Integer(value)
+        raise ArgumentError, "#{name} out of int64 range: #{v}" if v < INT64_MIN || v > INT64_MAX
+
+        v
+      end
+
+      def validate_live_desc!(desc, slot_id, generation)
+        if desc.state == SlotState::FREE || desc.generation != generation
+          raise StaleGenerationError.new(
+            "stale or released buffer (slot=#{slot_id}, expected_gen=#{generation}, actual_gen=#{desc.generation})",
+            Status::ERR_STALE_GEN
+          )
+        end
+
+        desc
+      end
+
       def validate_c_string!(value, name, allow_nil: false)
         return nil if allow_nil && value.nil?
 
@@ -508,7 +528,7 @@ module PolyDet
       def with_optional_i64_array(values)
         return yield(nil) if values.nil? || values.empty?
 
-        packed = values.map { |v| Integer(v) }.pack("q<*")
+        packed = values.map { |v| validate_i64!(v, :i64) }.pack("q<*")
         Fiddle::Pointer.malloc(packed.bytesize, Fiddle::RUBY_FREE) do |ptr|
           ptr[0, packed.bytesize] = packed
           yield ptr
@@ -914,7 +934,8 @@ module PolyDet
       @strides = strides.dup.freeze
     end
 
-    # Returns a sized `Fiddle::Pointer` pointing directly into the mmap payload.
+    # Returns a direct zero-copy `Fiddle::Pointer` pointing into the mmap payload
+    # (retaining an arena lease until the returned pointer is garbage-collected).
     def pointer
       @arena.data_pointer(@slot_id, @generation)
     end
@@ -927,13 +948,7 @@ module PolyDet
 
     # Refreshes cached metadata from C and checks generation validity.
     def refresh!
-      desc = info
-      if desc.state == SlotState::FREE || desc.generation != @generation
-        raise StaleGenerationError.new(
-          "stale or released buffer (slot=#{@slot_id}, expected_gen=#{@generation}, actual_gen=#{desc.generation})",
-          Status::ERR_STALE_GEN
-        )
-      end
+      desc = Native.validate_live_desc!(info, @slot_id, @generation)
       @dtype = desc.dtype
       @size = desc.size
       @shape = desc.shape
@@ -948,8 +963,9 @@ module PolyDet
 
     # Computes live CRC32C directly over the mmap bytes without Ruby copy.
     def compute_crc32c
-      ptr = pointer
-      PolyDet.crc32c(ptr, ptr.size)
+      @arena.with_data_pointer(@slot_id, @generation) do |ptr|
+        PolyDet.crc32c(ptr, ptr.size)
+      end
     end
 
     def verify_crc(expected_crc = nil)
@@ -977,35 +993,44 @@ module PolyDet
       )
     end
 
-    # Zero-copy byte slice read directly from `Fiddle::Pointer`.
+    # Copies a byte slice from the underlying `Fiddle::Pointer` into a Ruby binary `String`.
+    # Use `#pointer` for direct zero-copy mmap access without allocating a Ruby `String`.
     def read_bytes(offset = 0, length = nil)
-      ptr = pointer
       off = Integer(offset)
-      total = ptr.size
       raise RangeError, "negative offset #{off}" if off < 0
-      raise RangeError, "offset #{off} exceeds buffer size #{total}" if off > total
 
-      len = length.nil? ? (total - off) : Integer(length)
-      raise RangeError, "negative length #{len}" if len < 0
-      raise RangeError, "read [#{off}, #{off + len}) exceeds buffer size #{total}" if off + len > total
-      return "".b if len == 0
+      @arena.with_data_pointer(@slot_id, @generation) do |ptr|
+        total = ptr.size
+        raise RangeError, "offset #{off} exceeds buffer size #{total}" if off > total
 
-      ptr[off, len]
+        len = length.nil? ? (total - off) : Integer(length)
+        raise RangeError, "negative length #{len}" if len < 0
+        raise RangeError, "read [#{off}, #{off + len}) exceeds buffer size #{total}" if off + len > total
+        return "".b if len == 0
+
+        ptr[off, len]
+      end
     end
 
-    # Zero-copy byte slice write directly into `Fiddle::Pointer`.
+    # Copies bytes from a Ruby `String` into the underlying `Fiddle::Pointer`.
+    # Use `#pointer` for direct zero-copy mmap writes.
     def write_bytes(data, offset = 0)
       bytes = String(data).b
-      ptr = pointer
       off = Integer(offset)
-      total = ptr.size
       raise RangeError, "negative offset #{off}" if off < 0
-      raise RangeError, "write [#{off}, #{off + bytes.bytesize}) exceeds buffer size #{total}" if off + bytes.bytesize > total
 
-      ptr[off, bytes.bytesize] = bytes if bytes.bytesize > 0
-      bytes.bytesize
+      @arena.with_data_pointer(@slot_id, @generation) do |ptr|
+        total = ptr.size
+        raise RangeError, "write [#{off}, #{off + bytes.bytesize}) exceeds buffer size #{total}" if off + bytes.bytesize > total
+
+        ptr[off, bytes.bytesize] = bytes if bytes.bytesize > 0
+        bytes.bytesize
+      end
     end
 
+    # Typed `read_*` and `write_*` helpers below copy and pack/unpack elements
+    # between the underlying `Fiddle::Pointer` and Ruby `Array`/`Numeric` values.
+    # Use `#pointer` for direct zero-copy mmap access.
     def read_uint8_array(offset: 0, count: nil)
       read_packed("C*", 1, offset: offset, count: count)
     end
@@ -1068,10 +1093,12 @@ module PolyDet
       value
     end
 
+    # Copies packed IEEE-754 float64 elements from the `Fiddle::Pointer` into a Ruby `Array`.
     def read_float64_array(offset: 0, count: nil)
       read_packed("E*", 8, offset: offset, count: count)
     end
 
+    # Packs a Ruby `Array` of numeric values and copies the bytes into the `Fiddle::Pointer`.
     def write_float64_array(values, offset: 0)
       write_packed(values, "E*", 8, offset: offset)
     end
@@ -1079,20 +1106,22 @@ module PolyDet
     private
 
     def read_packed(format, elem_size, offset: 0, count: nil)
-      ptr = pointer
       off = Integer(offset)
-      total = ptr.size
       raise RangeError, "negative offset #{off}" if off < 0
-      raise RangeError, "offset #{off} exceeds buffer size #{total}" if off > total
 
-      elems = count.nil? ? ((total - off) / elem_size) : Integer(count)
-      raise RangeError, "negative count #{elems}" if elems < 0
+      @arena.with_data_pointer(@slot_id, @generation) do |ptr|
+        total = ptr.size
+        raise RangeError, "offset #{off} exceeds buffer size #{total}" if off > total
 
-      byte_len = elems * elem_size
-      raise RangeError, "read [#{off}, #{off + byte_len}) exceeds buffer size #{total}" if off + byte_len > total
-      return [] if elems == 0
+        elems = count.nil? ? ((total - off) / elem_size) : Integer(count)
+        raise RangeError, "negative count #{elems}" if elems < 0
 
-      ptr[off, byte_len].unpack(format)
+        byte_len = elems * elem_size
+        raise RangeError, "read [#{off}, #{off + byte_len}) exceeds buffer size #{total}" if off + byte_len > total
+        return [] if elems == 0
+
+        ptr[off, byte_len].unpack(format)
+      end
     end
 
     def write_packed(values, format, elem_size, offset: 0)
@@ -1109,20 +1138,57 @@ module PolyDet
 
   # Managed handle to a shared-memory `pd_arena_t*` arena.
   class Arena
-    # Separate state box so ObjectSpace finalizer never holds a reference to Arena.
-    State = Struct.new(:ptr, :closed)
+    # Separate state box so ObjectSpace finalizer never holds a reference to Arena or Fiddle::Pointer.
+    State = Struct.new(:ptr, :closed, :live_leases, :mutex)
     private_constant :State
 
     attr_reader :name
 
+    def self.with_state_lock(state)
+      if state.mutex.owned?
+        yield
+      else
+        state.mutex.synchronize { yield }
+      end
+    end
+
+    def self.close_unleased_ptr(ptr)
+      Native.pd_arena_close(ptr) if ptr && !ptr.null?
+    end
+
+    def self.close_state(state)
+      ptr_to_close = nil
+      with_state_lock(state) do
+        state.closed = true
+        if state.live_leases.zero? && state.ptr && !state.ptr.null?
+          ptr_to_close = state.ptr
+          state.ptr = nil
+        end
+      end
+      close_unleased_ptr(ptr_to_close)
+    end
+
+    def self.release_lease(state)
+      ptr_to_close = nil
+      with_state_lock(state) do
+        state.live_leases -= 1 if state.live_leases > 0
+        if state.closed && state.live_leases.zero? && state.ptr && !state.ptr.null?
+          ptr_to_close = state.ptr
+          state.ptr = nil
+        end
+      end
+      close_unleased_ptr(ptr_to_close)
+    end
+
     def self.make_finalizer(state)
       proc do
-        unless state.closed
-          state.closed = true
-          ptr = state.ptr
-          state.ptr = nil
-          Native.pd_arena_close(ptr) if ptr && !ptr.null?
-        end
+        close_state(state)
+      end
+    end
+
+    def self.make_lease_finalizer(state)
+      proc do
+        release_lease(state)
       end
     end
 
@@ -1177,23 +1243,19 @@ module PolyDet
 
     def initialize(name, ptr)
       @name = name.dup.freeze
-      @state = State.new(ptr, false)
+      @state = State.new(ptr, false, 0, Mutex.new)
       @cursors = {}
+      @cursor_mutex = Mutex.new
       ObjectSpace.define_finalizer(self, self.class.make_finalizer(@state))
     end
     private_class_method :new
 
     def closed?
-      @state.closed
+      self.class.with_state_lock(@state) { @state.closed }
     end
 
     def close
-      return nil if @state.closed
-
-      @state.closed = true
-      ptr = @state.ptr
-      @state.ptr = nil
-      Native.pd_arena_close(ptr) if ptr && !ptr.null?
+      self.class.close_state(@state)
       nil
     end
 
@@ -1201,7 +1263,7 @@ module PolyDet
       check_open!
       aid = Native.validate_u32!(actor_id, :actor_id)
       rt = Runtime.resolve(runtime)
-      rc = Native.pd_arena_register_actor(arena_ptr, aid, rt)
+      rc = with_arena_ptr { |ptr| Native.pd_arena_register_actor(ptr, aid, rt) }
       Native.check_status!(rc, "pd_arena_register_actor")
       true
     end
@@ -1209,7 +1271,7 @@ module PolyDet
     def stats
       check_open!
       Native::StatsStruct.malloc(Fiddle::RUBY_FREE) do |st|
-        rc = Native.pd_arena_stats(arena_ptr, st.to_ptr)
+        rc = with_arena_ptr { |ptr| Native.pd_arena_stats(ptr, st.to_ptr) }
         Native.check_status!(rc, "pd_arena_stats")
         Stats.from_struct(st)
       end
@@ -1217,7 +1279,7 @@ module PolyDet
 
     def verify_heap
       check_open!
-      rc = Native.pd_arena_verify_heap(arena_ptr)
+      rc = with_arena_ptr { |ptr| Native.pd_arena_verify_heap(ptr) }
       Native.check_status!(rc, "pd_arena_verify_heap")
       true
     end
@@ -1229,27 +1291,14 @@ module PolyDet
       runtime_id = Runtime.resolve(runtime)
       aid = Native.validate_u32!(actor_id, :actor_id)
 
-      shape_arr = shape ? Array(shape).map { |d| Integer(d) } : nil
-      if shape_arr && shape_arr.length > MAX_DIMS
-        raise ArgumentError, "shape dimensions (#{shape_arr.length}) exceed MAX_DIMS (#{MAX_DIMS})"
-      end
-      raise ArgumentError, "shape dimensions must be non-negative" if shape_arr&.any?(&:negative?)
-
+      shape_arr = parse_non_negative_dims(shape, "shape dimensions", max_dims: MAX_DIMS)
       ndim = shape_arr ? shape_arr.length : 0
-      strides_arr = strides ? Array(strides).map { |s| Integer(s) } : nil
+      strides_arr = parse_non_negative_dims(strides, "strides")
       if strides_arr && strides_arr.length != ndim
         raise ArgumentError, "strides length (#{strides_arr.length}) must match shape ndim (#{ndim})"
       end
 
-      byte_size =
-        if !size.nil?
-          Native.validate_u64!(size, :size)
-        elsif shape_arr
-          elem_count = shape_arr.empty? ? 0 : shape_arr.reduce(1, :*)
-          Native.validate_u64!(elem_count * DType.byte_size(dtype_id), :size)
-        else
-          raise ArgumentError, "either size or shape must be provided"
-        end
+      byte_size = resolve_alloc_byte_size(size, shape_arr, dtype_id)
 
       slot_id = 0
       generation = 0
@@ -1257,10 +1306,12 @@ module PolyDet
       Native.with_optional_i64_array(shape_arr) do |shape_ptr|
         Native.with_optional_i64_array(strides_arr) do |strides_ptr|
           slot_id, generation = Native.with_two_u32_out do |out_slot, out_gen|
-            rc = Native.pd_buf_alloc(
-              arena_ptr, aid, runtime_id, byte_size, dtype_id,
-              ndim, shape_ptr, strides_ptr, out_slot, out_gen
-            )
+            rc = with_arena_ptr do |ptr|
+              Native.pd_buf_alloc(
+                ptr, aid, runtime_id, byte_size, dtype_id,
+                ndim, shape_ptr, strides_ptr, out_slot, out_gen
+              )
+            end
           end
         end
       end
@@ -1298,23 +1349,22 @@ module PolyDet
       check_open!
       sid = Native.validate_u32!(slot_id, :slot_id)
       Native::BufDescStruct.malloc(Fiddle::RUBY_FREE) do |st|
-        rc = Native.pd_buf_info(arena_ptr, sid, st.to_ptr)
+        rc = with_arena_ptr { |ptr| Native.pd_buf_info(ptr, sid, st.to_ptr) }
         Native.check_status!(rc, "pd_buf_info")
         BufferDesc.from_struct(st)
       end
     end
 
+    # Returns a direct zero-copy `Fiddle::Pointer` backed by an arena lease until GC.
     def data_pointer(slot_id, generation)
-      check_open!
-      sid = Native.validate_u32!(slot_id, :slot_id)
-      gen = Native.validate_u32!(generation, :generation)
-      ptr = nil
-      byte_size = Native.with_u64_out do |out_size|
-        ptr = Native.pd_buf_data_ptr(arena_ptr, sid, gen, out_size)
-      end
-      raise_data_ptr_error!(sid, gen) if ptr.nil? || ptr.null?
+      fetch_buffer_pointer(slot_id, generation, transfer_lease: true)
+    end
 
-      Fiddle::Pointer.new(ptr.to_i, byte_size)
+    # Yields a scoped `Fiddle::Pointer` while holding an arena lease, releasing it on return.
+    def with_data_pointer(slot_id, generation, &block)
+      return data_pointer(slot_id, generation) unless block
+
+      fetch_buffer_pointer(slot_id, generation, transfer_lease: false, &block)
     end
 
     # Wraps an existing `(slot_id, generation)` buffer after checking liveness.
@@ -1324,14 +1374,8 @@ module PolyDet
       aid = Native.validate_u32!(actor_id, :actor_id)
       rt = Runtime.resolve(runtime)
 
-      desc = buffer_info(sid)
-      if desc.state == SlotState::FREE || desc.generation != gen
-        raise StaleGenerationError.new(
-          "stale or released buffer (slot=#{sid}, expected_gen=#{gen}, actual_gen=#{desc.generation})",
-          Status::ERR_STALE_GEN
-        )
-      end
-      data_pointer(sid, gen)
+      desc = Native.validate_live_desc!(buffer_info(sid), sid, gen)
+      with_data_pointer(sid, gen) { |_ptr| nil }
 
       Buffer.new(
         arena: self,
@@ -1350,7 +1394,7 @@ module PolyDet
       check_open!
       sid = Native.validate_u32!(slot_id, :slot_id)
       gen = Native.validate_u32!(generation, :generation)
-      rc = Native.pd_buf_acquire(arena_ptr, sid, gen)
+      rc = with_arena_ptr { |ptr| Native.pd_buf_acquire(ptr, sid, gen) }
       Native.check_status!(rc, "pd_buf_acquire")
       buffer(sid, gen)
     end
@@ -1365,7 +1409,7 @@ module PolyDet
 
       rc = Status::OK
       out_seq = Native.with_u64_out do |seq_ptr|
-        rc = Native.pd_buf_release(arena_ptr, aid, rt, sid, gen, prev_seq, seq_ptr)
+        rc = with_arena_ptr { |ptr| Native.pd_buf_release(ptr, aid, rt, sid, gen, prev_seq, seq_ptr) }
       end
       Native.check_status!(rc, "pd_buf_release")
       out_seq
@@ -1396,9 +1440,11 @@ module PolyDet
       ts = 0
       Native.with_optional_meta(meta) do |meta_ptr|
         seq, ts = Native.with_two_u64_out do |out_seq, out_ts|
-          rc = Native.pd_publish(
-            arena_ptr, aid, rt, sid, gen, prev_seq, c_tag, meta_ptr, out_seq, out_ts
-          )
+          rc = with_arena_ptr do |ptr|
+            Native.pd_publish(
+              ptr, aid, rt, sid, gen, prev_seq, c_tag, meta_ptr, out_seq, out_ts
+            )
+          end
         end
       end
       Native.check_status!(rc, "pd_publish")
@@ -1416,7 +1462,7 @@ module PolyDet
       new_cursor = Native.with_u64_out do |cur_ptr|
         cur_ptr[0, 8] = [cur_val].pack("Q<")
         Native::EventStruct.malloc(Fiddle::RUBY_FREE) do |ev_st|
-          rc = Native.pd_consume_next(arena_ptr, aid, rt, cur_ptr, ev_st.to_ptr)
+          rc = with_arena_ptr { |ptr| Native.pd_consume_next(ptr, aid, rt, cur_ptr, ev_st.to_ptr) }
           if rc == Status::OK
             updated = cur_ptr[0, 8].unpack1("Q<")
             event = Event.from_struct(ev_st, next_cursor: updated)
@@ -1429,12 +1475,16 @@ module PolyDet
     end
 
     def consume_next(actor_id, cursor = nil, runtime: Runtime::RUBY)
+      check_open!
       aid = Native.validate_u32!(actor_id, :actor_id)
-      use_internal = cursor.nil?
-      cur = use_internal ? (@cursors[aid] ||= 0) : cursor
-      event, new_cursor = consume_next_with_cursor(aid, cur, runtime: runtime)
-      @cursors[aid] = new_cursor if use_internal
-      event
+      return consume_next_with_cursor(aid, cursor, runtime: runtime).first unless cursor.nil?
+
+      @cursor_mutex.synchronize do
+        cur = (@cursors[aid] ||= 0)
+        event, new_cursor = consume_next_with_cursor(aid, cur, runtime: runtime)
+        @cursors[aid] = new_cursor
+        event
+      end
     end
 
     def try_consume_next(actor_id, cursor = nil, runtime: Runtime::RUBY)
@@ -1443,24 +1493,47 @@ module PolyDet
       nil
     end
 
+    def reset_cursor(actor_id, seq = 0)
+      check_open!
+      aid = Native.validate_u32!(actor_id, :actor_id)
+      seq_val = Native.validate_u64!(seq, :seq)
+      @cursor_mutex.synchronize do
+        @cursors[aid] = seq_val
+      end
+      seq_val
+    end
+
     def verify_crc(slot_id, generation, expected_crc = nil)
       check_open!
       sid = Native.validate_u32!(slot_id, :slot_id)
       gen = Native.validate_u32!(generation, :generation)
-      crc = expected_crc.nil? ? buffer_info(sid).crc32c : Native.validate_u32!(expected_crc, :expected_crc)
-      rc = Native.pd_verify_buf_crc(arena_ptr, sid, gen, crc)
+      crc =
+        if expected_crc.nil?
+          desc = Native.validate_live_desc!(buffer_info(sid), sid, gen)
+          if desc.state != SlotState::PUBLISHED
+            raise InvalidError.new(
+              "cannot verify implicit CRC on unpublished buffer",
+              Status::ERR_INVALID
+            )
+          end
+          desc.crc32c
+        else
+          Native.validate_u32!(expected_crc, :expected_crc)
+        end
+
+      rc = with_arena_ptr { |ptr| Native.pd_verify_buf_crc(ptr, sid, gen, crc) }
       Native.check_status!(rc, "pd_verify_buf_crc")
       true
     end
 
     def log_event(actor_id: 0, runtime: Runtime::RUBY, op: Op::CUSTOM,
-                  slot_id: 0, generation: 0, prev_causal_seq: 0, tag: nil, meta: nil)
+                  slot_id: nil, generation: 0, prev_causal_seq: 0, tag: nil, meta: nil)
       check_open!
       aid = Native.validate_u32!(actor_id, :actor_id)
       rt = Runtime.resolve(runtime)
       op_id = Op.resolve(op)
-      sid = Native.validate_u32!(slot_id, :slot_id)
       gen = Native.validate_u32!(generation, :generation)
+      sid = slot_id.nil? ? (gen.zero? ? Native::UINT32_MAX : 0) : Native.validate_u32!(slot_id, :slot_id)
       prev_seq = Native.extract_causal_seq(prev_causal_seq)
       c_tag = Native.validate_c_string!(tag, :tag, allow_nil: true)
 
@@ -1469,9 +1542,11 @@ module PolyDet
       ts = 0
       Native.with_optional_meta(meta) do |meta_ptr|
         seq, ts = Native.with_two_u64_out do |out_seq, out_ts|
-          rc = Native.pd_log_event(
-            arena_ptr, aid, rt, op_id, sid, gen, prev_seq, c_tag, meta_ptr, out_seq, out_ts
-          )
+          rc = with_arena_ptr do |ptr|
+            Native.pd_log_event(
+              ptr, aid, rt, op_id, sid, gen, prev_seq, c_tag, meta_ptr, out_seq, out_ts
+            )
+          end
         end
       end
       Native.check_status!(rc, "pd_log_event")
@@ -1480,14 +1555,14 @@ module PolyDet
 
     def event_count
       check_open!
-      Native.pd_event_count(arena_ptr)
+      with_arena_ptr { |ptr| Native.pd_event_count(ptr) }
     end
 
     def read_event(seq)
       check_open!
       seq_val = Native.validate_u64!(seq, :seq)
       Native::EventStruct.malloc(Fiddle::RUBY_FREE) do |ev_st|
-        rc = Native.pd_read_event(arena_ptr, seq_val, ev_st.to_ptr)
+        rc = with_arena_ptr { |ptr| Native.pd_read_event(ptr, seq_val, ev_st.to_ptr) }
         Native.check_status!(rc, "pd_read_event")
         Event.from_struct(ev_st)
       end
@@ -1496,7 +1571,7 @@ module PolyDet
     def export_trace(path)
       check_open!
       c_path = Native.validate_c_string!(path, :path)
-      rc = Native.pd_trace_export(arena_ptr, c_path)
+      rc = with_arena_ptr { |ptr| Native.pd_trace_export(ptr, c_path) }
       Native.check_status!(rc, "pd_trace_export(#{c_path})")
       c_path
     end
@@ -1504,7 +1579,7 @@ module PolyDet
     def verify_arena(raise_on_error: true)
       check_open!
       Native::VerifyReportStruct.malloc(Fiddle::RUBY_FREE) do |rep_st|
-        rc = Native.pd_trace_verify_arena(arena_ptr, rep_st.to_ptr)
+        rc = with_arena_ptr { |ptr| Native.pd_trace_verify_arena(ptr, rep_st.to_ptr) }
         report = VerifyReport.from_struct(rep_st)
         Native.check_status!(rc, "pd_trace_verify_arena", report: report) if raise_on_error && rc != Status::OK
         report
@@ -1514,21 +1589,91 @@ module PolyDet
     private
 
     def check_open!
-      raise Error, "Arena '#{@name}' is closed" if @state.closed || @state.ptr.nil? || @state.ptr.null?
+      is_closed = self.class.with_state_lock(@state) { @state.closed || @state.ptr.nil? || @state.ptr.null? }
+      raise Error, "Arena '#{@name}' is closed" if is_closed
     end
 
-    def arena_ptr
-      @state.ptr
+    def acquire_arena_lease
+      arena_p = nil
+      self.class.with_state_lock(@state) do
+        unless @state.closed || @state.ptr.nil? || @state.ptr.null?
+          arena_p = @state.ptr
+          @state.live_leases += 1
+        end
+      end
+      raise Error, "Arena '#{@name}' is closed" if arena_p.nil?
+
+      arena_p
+    end
+
+    def with_arena_ptr
+      arena_p = acquire_arena_lease
+      begin
+        yield arena_p
+      ensure
+        self.class.release_lease(@state)
+      end
+    end
+
+    def fetch_buffer_pointer(slot_id, generation, transfer_lease: false)
+      sid = Native.validate_u32!(slot_id, :slot_id)
+      gen = Native.validate_u32!(generation, :generation)
+      arena_p = acquire_arena_lease
+      lease_kept = false
+      begin
+        ptr = nil
+        byte_size = Native.with_u64_out do |out_size|
+          ptr = Native.pd_buf_data_ptr(arena_p, sid, gen, out_size)
+        end
+        raise_data_ptr_error!(sid, gen) if ptr.nil? || ptr.null?
+
+        fiddle_ptr = Fiddle::Pointer.new(ptr.to_i, byte_size)
+        if transfer_lease
+          ObjectSpace.define_finalizer(fiddle_ptr, self.class.make_lease_finalizer(@state))
+          lease_kept = true
+          fiddle_ptr
+        else
+          yield fiddle_ptr
+        end
+      ensure
+        self.class.release_lease(@state) unless lease_kept
+      end
+    end
+
+    def parse_non_negative_dims(values, label, max_dims: nil)
+      return nil if values.nil?
+
+      arr = Array(values).map { |v| Integer(v) }
+      if max_dims && arr.length > max_dims
+        raise ArgumentError, "#{label} (#{arr.length}) exceed MAX_DIMS (#{max_dims})"
+      end
+
+      arr.each do |val|
+        raise ArgumentError, "#{label} must be non-negative" if val.negative?
+        raise ArgumentError, "#{label} value #{val} exceeds int64 max" if val > Native::INT64_MAX
+      end
+      arr
+    end
+
+    def resolve_alloc_byte_size(size, shape_arr, dtype_id)
+      return Native.validate_u64!(size, :size) unless size.nil?
+      raise ArgumentError, "either size or shape must be provided" unless shape_arr
+
+      elem_count = shape_arr.reduce(1, :*)
+      if elem_count.zero?
+        raise InvalidError.new("zero-byte buffers are not supported", Status::ERR_INVALID)
+      end
+
+      elem_width = DType.byte_size(dtype_id)
+      if elem_count > Native::UINT64_MAX / elem_width
+        raise ArgumentError, "buffer byte size overflows uint64"
+      end
+
+      elem_count * elem_width
     end
 
     def raise_data_ptr_error!(sid, gen)
-      desc = buffer_info(sid)
-      if desc.state == SlotState::FREE || desc.generation != gen
-        raise StaleGenerationError.new(
-          "stale or released buffer (slot=#{sid}, expected_gen=#{gen}, actual_gen=#{desc.generation})",
-          Status::ERR_STALE_GEN
-        )
-      end
+      Native.validate_live_desc!(buffer_info(sid), sid, gen)
       raise Error.new("buffer data pointer unavailable (slot=#{sid}, gen=#{gen})", Status::ERR_INVALID)
     end
   end

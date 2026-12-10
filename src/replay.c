@@ -72,16 +72,90 @@ static const uint32_t pd_crc32c_table[256] = {
     0xBE2DA0A5u, 0x4C4623A6u, 0x5F16D052u, 0xAD7D5351u
 };
 
+static pthread_once_t pd_crc32c_once = PTHREAD_ONCE_INIT;
+static uint32_t pd_crc32c_tables[8][256];
+
+static void pd_crc32c_init_tables(void) {
+    for (uint32_t i = 0; i < 256u; i++) {
+        pd_crc32c_tables[0][i] = pd_crc32c_table[i];
+    }
+    for (uint32_t t = 1; t < 8u; t++) {
+        for (uint32_t i = 0; i < 256u; i++) {
+            uint32_t prev = pd_crc32c_tables[t - 1u][i];
+            pd_crc32c_tables[t][i] = (prev >> 8) ^ pd_crc32c_tables[0][prev & 0xFFu];
+        }
+    }
+}
+
+#if defined(__x86_64__) && defined(__GNUC__)
+__attribute__((target("sse4.2")))
+static uint32_t pd_crc32c_hw(const uint8_t* p, uint64_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    while (len > 0ULL && (((uintptr_t)p) & 7u) != 0u) {
+        crc = __builtin_ia32_crc32qi(crc, *p++);
+        len--;
+    }
+    uint64_t crc64 = (uint64_t)crc;
+    while (len >= 8ULL) {
+        uint64_t chunk = 0;
+        memcpy(&chunk, p, sizeof(chunk));
+        crc64 = __builtin_ia32_crc32di(crc64, chunk);
+        p += 8;
+        len -= 8ULL;
+    }
+    crc = (uint32_t)crc64;
+    while (len > 0ULL) {
+        crc = __builtin_ia32_crc32qi(crc, *p++);
+        len--;
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+#endif
+
+static uint32_t pd_crc32c_sw(const uint8_t* p, uint64_t len) {
+    (void)pthread_once(&pd_crc32c_once, pd_crc32c_init_tables);
+    uint32_t crc = 0xFFFFFFFFu;
+
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    while (len > 0ULL && (((uintptr_t)p) & 7u) != 0u) {
+        crc = pd_crc32c_tables[0][(crc ^ *p++) & 0xFFu] ^ (crc >> 8);
+        len--;
+    }
+    while (len >= 8ULL) {
+        uint64_t chunk = 0;
+        memcpy(&chunk, p, sizeof(chunk));
+        crc ^= (uint32_t)chunk;
+        uint32_t hi = (uint32_t)(chunk >> 32);
+        crc = pd_crc32c_tables[7][crc & 0xFFu] ^
+              pd_crc32c_tables[6][(crc >> 8) & 0xFFu] ^
+              pd_crc32c_tables[5][(crc >> 16) & 0xFFu] ^
+              pd_crc32c_tables[4][(crc >> 24) & 0xFFu] ^
+              pd_crc32c_tables[3][hi & 0xFFu] ^
+              pd_crc32c_tables[2][(hi >> 8) & 0xFFu] ^
+              pd_crc32c_tables[1][(hi >> 16) & 0xFFu] ^
+              pd_crc32c_tables[0][(hi >> 24) & 0xFFu];
+        p += 8;
+        len -= 8ULL;
+    }
+#endif
+    while (len > 0ULL) {
+        crc = pd_crc32c_tables[0][(crc ^ *p++) & 0xFFu] ^ (crc >> 8);
+        len--;
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
 uint32_t pd_crc32c(const void* data, uint64_t len) {
     if (len == 0ULL || !data) {
         return 0u;
     }
     const uint8_t* p = (const uint8_t*)data;
-    uint32_t crc = 0xFFFFFFFFu;
-    for (uint64_t i = 0; i < len; i++) {
-        crc = pd_crc32c_table[(crc ^ p[i]) & 0xFFu] ^ (crc >> 8);
+#if defined(__x86_64__) && defined(__GNUC__)
+    if (__builtin_cpu_supports("sse4.2")) {
+        return pd_crc32c_hw(p, len);
     }
-    return crc ^ 0xFFFFFFFFu;
+#endif
+    return pd_crc32c_sw(p, len);
 }
 
 uint64_t pd_prng_next(uint64_t* state) {
@@ -277,6 +351,13 @@ static int32_t pd_verifier_step(
         }
     }
 
+    for (size_t i = 0; i < sizeof(ev->reserved); i++) {
+        if (ev->reserved[i] != 0u) {
+            pd_report_fail(report, PD_ERR_CORRUPT, bad_idx, "non-zero reserved bytes in event");
+            return PD_ERR_CORRUPT;
+        }
+    }
+
     if (v->full_from_seed || idx > 0ULL) {
         v->expected_hash = pd_state_hash_step(v->expected_hash, ev);
         if (ev->state_hash != v->expected_hash) {
@@ -347,8 +428,18 @@ int32_t pd_trace_export(pd_arena_t* arena, const char* path) {
     thdr.reserved = 0u;
     thdr.header_crc32c = pd_crc32c(&thdr, sizeof(thdr));
 
-    FILE* fp = fopen(path, "wb");
+    size_t path_len = strlen(path);
+    size_t tmp_cap = path_len + 48u;
+    char* tmp_path = malloc(tmp_cap);
+    if (!tmp_path) {
+        free(snapshot);
+        return PD_ERR_NOMEM;
+    }
+    snprintf(tmp_path, tmp_cap, "%s.tmp.%ld", path, (long)getpid());
+
+    FILE* fp = fopen(tmp_path, "wb");
     if (!fp) {
+        free(tmp_path);
         free(snapshot);
         return PD_ERR_IO;
     }
@@ -360,9 +451,16 @@ int32_t pd_trace_export(pd_arena_t* arena, const char* path) {
     free(snapshot);
 
     if (w1 != 1 || w2 != (size_t)count || fflush_rc != 0 || fclose_rc != 0) {
-        (void)unlink(path);
+        (void)unlink(tmp_path);
+        free(tmp_path);
         return PD_ERR_IO;
     }
+    if (rename(tmp_path, path) != 0) {
+        (void)unlink(tmp_path);
+        free(tmp_path);
+        return PD_ERR_IO;
+    }
+    free(tmp_path);
     return PD_OK;
 }
 

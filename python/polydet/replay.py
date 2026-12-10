@@ -48,7 +48,7 @@ class VerifyReport:
         if not msg and effective_status < 0:
             msg = strerror(effective_status)
         final_hash = int(c_report.final_state_hash)
-        if override_hash is not None and override_hash != 0:
+        if override_hash is not None and effective_status >= 0:
             final_hash = int(override_hash)
         return cls(
             event_count=int(c_report.event_count),

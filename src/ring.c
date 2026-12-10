@@ -1,5 +1,22 @@
 #include "polydet_internal.h"
 
+int32_t pd_ring_validate_append_locked(const pd_arena_t* arena, uint64_t prev_causal_seq) {
+    const pd_arena_header_t* hdr = arena->hdr;
+
+    if (prev_causal_seq > hdr->total_events) {
+        return PD_ERR_CAUSAL;
+    }
+
+    if (prev_causal_seq > 0ULL && prev_causal_seq >= hdr->oldest_retained_seq) {
+        uint64_t pidx = (prev_causal_seq - 1ULL) & ((uint64_t)hdr->ring_capacity - 1ULL);
+        const pd_event_t* parent = &arena->ring[pidx];
+        if (parent->seq != prev_causal_seq) {
+            return PD_ERR_CORRUPT;
+        }
+    }
+    return PD_OK;
+}
+
 int32_t pd_ring_append_locked(
     pd_arena_t* arena,
     uint32_t actor_id,
@@ -17,17 +34,15 @@ int32_t pd_ring_append_locked(
 ) {
     pd_arena_header_t* hdr = arena->hdr;
 
-    if (prev_causal_seq > hdr->total_events) {
-        return PD_ERR_CAUSAL;
+    int32_t vrc = pd_ring_validate_append_locked(arena, prev_causal_seq);
+    if (vrc != PD_OK) {
+        return vrc;
     }
 
     uint64_t base_ts = hdr->lamport_ts;
     if (prev_causal_seq > 0ULL && prev_causal_seq >= hdr->oldest_retained_seq) {
         uint64_t pidx = (prev_causal_seq - 1ULL) & ((uint64_t)hdr->ring_capacity - 1ULL);
         const pd_event_t* parent = &arena->ring[pidx];
-        if (parent->seq != prev_causal_seq) {
-            return PD_ERR_CORRUPT;
-        }
         if (parent->lamport_ts > base_ts) {
             base_ts = parent->lamport_ts;
         }
@@ -128,8 +143,6 @@ int32_t pd_publish(
     }
 
     uint32_t crc = pd_crc32c(arena->base + desc->offset, desc->size);
-    desc->crc32c = crc;
-    desc->state = PD_SLOT_PUBLISHED;
 
     err = pd_ring_append_locked(
         arena,
@@ -146,6 +159,11 @@ int32_t pd_publish(
         out_seq,
         out_lamport_ts
     );
+
+    if (err == PD_OK) {
+        desc->crc32c = crc;
+        desc->state = PD_SLOT_PUBLISHED;
+    }
 
     pd_unlock(arena);
     return err;
@@ -261,7 +279,12 @@ int32_t pd_log_event(
     uint64_t* out_seq,
     uint64_t* out_lamport_ts
 ) {
-    if (!arena || op < (uint32_t)PD_OP_ARENA_INIT || op > (uint32_t)PD_OP_CHECKPOINT) {
+    if (!arena || (op != (uint32_t)PD_OP_BUF_CONSUME &&
+                   op != (uint32_t)PD_OP_CUSTOM &&
+                   op != (uint32_t)PD_OP_CHECKPOINT)) {
+        return PD_ERR_INVALID;
+    }
+    if (op == (uint32_t)PD_OP_BUF_CONSUME && expected_gen == 0u) {
         return PD_ERR_INVALID;
     }
 

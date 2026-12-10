@@ -1,8 +1,8 @@
 CC      := gcc
-CFLAGS  := -std=c11 -Wall -Wextra -Werror -O2 -fPIC -pthread -Iinclude
+CFLAGS  := -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -O2 -fPIC -fvisibility=hidden -pthread -Iinclude
 LDFLAGS := -shared -pthread -lrt
 
-ASAN_CFLAGS  := -std=c11 -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -pthread -Iinclude
+ASAN_CFLAGS  := -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -pthread -Iinclude
 ASAN_LDFLAGS := -fsanitize=address,undefined -pthread -lrt
 
 BUILD_DIR := build

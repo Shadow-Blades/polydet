@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import tempfile
 import time
 import unittest
 import uuid
@@ -18,6 +19,7 @@ from polydet import (
     CausalOrderError,
     CorruptDataError,
     DType,
+    InvalidArgumentError,
     Op,
     Runtime,
     replay_trace_file,
@@ -27,16 +29,7 @@ from polydet import (
 from polydet._ffi import ffi
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SANDBOX_DIR = Path("/dev/shm/polydet_1gb_test_sandbox")
-PROTECTED_SANDBOX_FILES = frozenset(
-    {
-        "hostage_arena.bin",
-        "active_reservation.lock",
-        "README_RESERVED_BY_AI.txt",
-    }
-)
-MAX_TEST_ARENA_BYTES = 32 * 1024 * 1024
-MAX_COMBINED_BUDGET_BYTES = 1024 * 1024 * 1024
+MAX_FOOTPRINT_BYTES = 128 * 1024 * 1024
 
 # Byte offsets verified against include/polydet.h & src/polydet_internal.h
 TRACE_HEADER_BYTES = 48
@@ -44,6 +37,7 @@ EVENT_STRUCT_BYTES = ffi.sizeof("pd_event_t")
 EVENT_OFFSET_LAMPORT_TS = 8
 EVENT_OFFSET_PREV_CAUSAL_SEQ = 16
 EVENT_OFFSET_STATE_HASH = 104
+EVENT_OFFSET_RESERVED = 112
 
 
 def run_ruby(script: str, *args: str, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
@@ -119,18 +113,26 @@ def process_tree_rss_bytes(root_pid: int) -> int:
     return total
 
 
-def sandbox_shm_bytes() -> int:
-    """Return total bytes stored inside /dev/shm/polydet_1gb_test_sandbox."""
-    if not SANDBOX_DIR.exists():
+def create_temp_dir(prefix: str = "polydet_test_") -> tempfile.TemporaryDirectory[str]:
+    """Create a TemporaryDirectory in /dev/shm when writable, else the default tempdir."""
+    shm = Path("/dev/shm")
+    base = str(shm) if shm.is_dir() and os.access(shm, os.W_OK | os.X_OK) else None
+    return tempfile.TemporaryDirectory(prefix=prefix, dir=base)
+
+
+def dir_size_bytes(directory: Path) -> int:
+    """Return total bytes stored inside directory."""
+    if not directory.exists():
         return 0
-    return sum(p.stat().st_size for p in SANDBOX_DIR.rglob("*") if p.is_file())
+    return sum(p.stat().st_size for p in directory.rglob("*") if p.is_file())
 
 
 class CrossRuntimeIntegrationTest(unittest.TestCase):
     """End-to-end Python <-> Ruby shared-memory, trace replay, and adversarial tests."""
 
     def setUp(self) -> None:
-        SANDBOX_DIR.mkdir(parents=True, exist_ok=True)
+        self._tmp_dir = create_temp_dir("polydet_it_")
+        self._work_dir = Path(self._tmp_dir.name)
         self._temp_paths: list[Path] = []
         self._open_arenas: list[Arena] = []
         self._child_procs: list[subprocess.Popen[str]] = []
@@ -150,18 +152,15 @@ class CrossRuntimeIntegrationTest(unittest.TestCase):
             except Exception:
                 pass
         for path in reversed(self._temp_paths):
-            if path.name in PROTECTED_SANDBOX_FILES:
-                continue
             try:
                 Arena.unlink(str(path))
             except Exception:
                 path.unlink(missing_ok=True)
+        self._tmp_dir.cleanup()
 
-    def _sandbox_path(self, prefix: str, suffix: str) -> Path:
+    def _temp_path(self, prefix: str, suffix: str) -> Path:
         token = f"{prefix}_{os.getpid()}_{uuid.uuid4().hex[:8]}{suffix}"
-        path = SANDBOX_DIR / token
-        assert path.parent == SANDBOX_DIR
-        assert path.name not in PROTECTED_SANDBOX_FILES
+        path = self._work_dir / token
         self._temp_paths.append(path)
         return path
 
@@ -172,8 +171,7 @@ class CrossRuntimeIntegrationTest(unittest.TestCase):
         ring_capacity: int = 1024,
         seed: int = 0xDEADBEEF1234,
     ) -> tuple[Arena, Path]:
-        self.assertLessEqual(arena_bytes, MAX_TEST_ARENA_BYTES)
-        path = self._sandbox_path(prefix, ".pd")
+        path = self._temp_path(prefix, ".pd")
         arena = Arena.create(str(path), arena_bytes, ring_capacity=ring_capacity, seed=seed)
         self._open_arenas.append(arena)
         return arena, path
@@ -185,7 +183,7 @@ class CrossRuntimeIntegrationTest(unittest.TestCase):
             ring_capacity=1024,
             seed=0xDEADBEEF1234,
         )
-        trace_path = self._sandbox_path("py_rb_py_trace", ".pdtr")
+        trace_path = self._temp_path("py_rb_py_trace", ".pdtr")
 
         arena.register_actor(1, Runtime.PYTHON)
         arena.register_actor(2, Runtime.RUBY)
@@ -344,7 +342,7 @@ puts JSON.generate(
             ring_capacity=2048,
             seed=0xCAFEBABE1234,
         )
-        trace_path = self._sandbox_path("pingpong_100_trace", ".pdtr")
+        trace_path = self._temp_path("pingpong_100_trace", ".pdtr")
 
         arena.register_actor(1, Runtime.PYTHON)
         arena.register_actor(2, Runtime.RUBY)
@@ -489,10 +487,11 @@ puts JSON.generate(replayed_events: rr.replayed_events, final_state_hash: rr.fin
             ring_capacity=512,
             seed=0xBADF00D,
         )
-        good_trace = self._sandbox_path("adv_good", ".pdtr")
-        bad_lamport_trace = self._sandbox_path("adv_bad_lamport", ".pdtr")
-        bad_causal_trace = self._sandbox_path("adv_bad_causal", ".pdtr")
-        bad_hash_trace = self._sandbox_path("adv_bad_hash", ".pdtr")
+        good_trace = self._temp_path("adv_good", ".pdtr")
+        bad_lamport_trace = self._temp_path("adv_bad_lamport", ".pdtr")
+        bad_causal_trace = self._temp_path("adv_bad_causal", ".pdtr")
+        bad_hash_trace = self._temp_path("adv_bad_hash", ".pdtr")
+        bad_reserved_trace = self._temp_path("adv_bad_reserved", ".pdtr")
 
         arena.register_actor(1, Runtime.PYTHON)
         arena.register_actor(2, Runtime.RUBY)
@@ -618,6 +617,12 @@ end
         tampered[ev2_off + EVENT_OFFSET_STATE_HASH] ^= 0x01
         bad_hash_trace.write_bytes(tampered)
 
+        # 4. Tamper ev.reserved (offset 112..128) -> CorruptDataError / PolyDet::CorruptDataError
+        tampered = bytearray(raw_good)
+        tampered[ev2_off + EVENT_OFFSET_RESERVED] ^= 0x01
+        tampered[ev2_off + EVENT_OFFSET_RESERVED + 15] ^= 0x80
+        bad_reserved_trace.write_bytes(tampered)
+
         with self.assertRaises(CausalOrderError):
             verify_trace_file(str(bad_lamport_trace), raise_on_error=True)
         with self.assertRaises(CausalOrderError):
@@ -632,6 +637,11 @@ end
             verify_trace_file(str(bad_hash_trace), raise_on_error=True)
         with self.assertRaises(CorruptDataError):
             replay_trace_file(str(bad_hash_trace), raise_on_error=True)
+
+        with self.assertRaises(CorruptDataError):
+            verify_trace_file(str(bad_reserved_trace), raise_on_error=True)
+        with self.assertRaises(CorruptDataError):
+            replay_trace_file(str(bad_reserved_trace), raise_on_error=True)
 
         ruby_tamper_check = r"""
 require "polydet"
@@ -653,12 +663,14 @@ end
 expect_error(ARGV[0], PolyDet::CausalError, "lamport")
 expect_error(ARGV[1], PolyDet::CausalError, "prev_causal_seq")
 expect_error(ARGV[2], PolyDet::CorruptDataError, "state_hash")
+expect_error(ARGV[3], PolyDet::CorruptDataError, "reserved")
 """
         rb_tamper_proc = run_ruby(
             ruby_tamper_check,
             str(bad_lamport_trace),
             str(bad_causal_trace),
             str(bad_hash_trace),
+            str(bad_reserved_trace),
         )
         self.assertEqual(
             rb_tamper_proc.returncode,
@@ -668,39 +680,97 @@ expect_error(ARGV[2], PolyDet::CorruptDataError, "state_hash")
         self.assertIn("lamport=PolyDet::CausalError:-8", rb_tamper_proc.stdout)
         self.assertIn("prev_causal_seq=PolyDet::CausalError:-8", rb_tamper_proc.stdout)
         self.assertIn("state_hash=PolyDet::CorruptDataError:-7", rb_tamper_proc.stdout)
+        self.assertIn("reserved=PolyDet::CorruptDataError:-7", rb_tamper_proc.stdout)
 
-    def test_sandbox_1gb_memory_budget_compliance(self) -> None:
-        hostage_file = SANDBOX_DIR / "hostage_arena.bin"
-        lock_file = SANDBOX_DIR / "active_reservation.lock"
+        # (d) Forging Op.BUF_RELEASE via log_event is rejected in both Python and Ruby
+        forge_buf = arena.alloc_bytes(1, 64, runtime=Runtime.PYTHON)
+        with self.assertRaises(InvalidArgumentError):
+            arena.log_event(
+                actor_id=1,
+                op=Op.BUF_RELEASE,
+                slot_id=forge_buf.slot_id,
+                generation=forge_buf.generation,
+                runtime=Runtime.PYTHON,
+            )
 
-        # Verify sandbox holds active 512 MiB hostage if reservation lock is present
-        if lock_file.exists():
-            self.assertTrue(hostage_file.exists(), "active_reservation.lock present without hostage_arena.bin")
-            self.assertGreaterEqual(hostage_file.stat().st_size, 512 * 1024 * 1024)
+        ruby_forge_check = r"""
+require "polydet"
 
-        # Open a 16 MiB arena AND a live Ruby child holding the arena mapped, then measure peak budget
+PolyDet::Arena.open(ARGV[0]) do |arena|
+  slot_id = Integer(ARGV[1])
+  generation = Integer(ARGV[2])
+  raised = false
+  begin
+    arena.log_event(
+      actor_id: 2,
+      runtime: PolyDet::Runtime::RUBY,
+      op: PolyDet::Op::BUF_RELEASE,
+      slot_id: slot_id,
+      generation: generation
+    )
+  rescue PolyDet::InvalidError => e
+    raised = true
+    puts "forged_release=#{e.class}:#{e.status}"
+  end
+  raise "expected PolyDet::InvalidError for forged BUF_RELEASE" unless raised
+end
+"""
+        rb_forge_proc = run_ruby(
+            ruby_forge_check,
+            str(arena_path),
+            str(forge_buf.slot_id),
+            str(forge_buf.generation),
+        )
+        self.assertEqual(
+            rb_forge_proc.returncode,
+            0,
+            f"stderr={rb_forge_proc.stderr}\nstdout={rb_forge_proc.stdout}",
+        )
+        self.assertIn("forged_release=PolyDet::InvalidError:-1", rb_forge_proc.stdout)
+        arena.release(forge_buf, actor_id=1)
+        self.assertTrue(arena.verify_heap())
+
+    def test_cross_process_memory_footprint(self) -> None:
         arena, arena_path = self._create_arena(
-            "budget_probe",
+            "footprint_probe",
             arena_bytes=16 * 1024 * 1024,
             ring_capacity=512,
             seed=0x13572468,
         )
+        arena.register_actor(1, Runtime.PYTHON)
+        arena.register_actor(2, Runtime.RUBY)
+
         buf = arena.alloc_array(1, (1024, 1024), np.float64, runtime=Runtime.PYTHON)
         buf.as_numpy()[:] = 3.14159265
-        pub_seq, _ = buf.publish(actor_id=1, tag="budget-8mb-tensor")
+        pub_seq, _ = buf.publish(actor_id=1, tag="footprint-8mb-tensor")
 
         ruby_hold = r"""
 require "polydet"
 PolyDet::Arena.open(ARGV[0]) do |arena|
+  slot_id = Integer(ARGV[1])
+  generation = Integer(ARGV[2])
+  view = arena.acquire(slot_id, generation)
+  ptr = view.pointer
+  _head = ptr[0, 8].unpack1("E")
+  _tail = ptr[view.size - 8, 8].unpack1("E")
   puts "READY"
   $stdout.flush
   $stdin.gets
+  view.release(actor_id: 2, runtime: PolyDet::Runtime::RUBY)
 end
 """
         env = os.environ.copy()
         env.setdefault("POLYDET_LIB", str(REPO_ROOT / "build" / "libpolydet.so"))
         proc = subprocess.Popen(
-            ["ruby", "-Iruby/lib", "-e", ruby_hold, str(arena_path)],
+            [
+                "ruby",
+                "-Iruby/lib",
+                "-e",
+                ruby_hold,
+                str(arena_path),
+                str(buf.slot_id),
+                str(buf.generation),
+            ],
             cwd=str(REPO_ROOT),
             env=env,
             text=True,
@@ -713,13 +783,13 @@ end
         ready_line = proc.stdout.readline().strip() if proc.stdout else ""
         self.assertEqual(ready_line, "READY")
 
-        shm_bytes = sandbox_shm_bytes()
+        shm_bytes = dir_size_bytes(self._work_dir)
         rss_bytes = process_tree_rss_bytes(os.getpid())
         combined_bytes = shm_bytes + rss_bytes
         print(
-            f"[sandbox_budget] shm={shm_bytes / (1024**2):.2f} MiB, "
+            f"[footprint] shm={shm_bytes / (1024**2):.2f} MiB, "
             f"rss={rss_bytes / (1024**2):.2f} MiB, "
-            f"combined={combined_bytes / (1024**2):.2f} MiB (< 1024 MiB)",
+            f"combined={combined_bytes / (1024**2):.2f} MiB (< 128 MiB)",
             flush=True,
         )
 
@@ -731,13 +801,13 @@ end
 
         arena.release(buf, actor_id=1, prev_causal_seq=pub_seq)
         self.assertEqual(arena.stats().active_slots, 0)
+        self.assertTrue(arena.verify_heap())
 
-        if lock_file.exists():
-            self.assertGreaterEqual(shm_bytes, 512 * 1024 * 1024)
+        self.assertGreaterEqual(shm_bytes, 16 * 1024 * 1024)
         self.assertLess(
             combined_bytes,
-            MAX_COMBINED_BUDGET_BYTES,
-            f"Exceeded 1 GiB combined budget: shm={shm_bytes / (1024**2):.2f} MiB + "
+            MAX_FOOTPRINT_BYTES,
+            f"Exceeded 128 MiB combined footprint: shm={shm_bytes / (1024**2):.2f} MiB + "
             f"rss={rss_bytes / (1024**2):.2f} MiB = {combined_bytes / (1024**2):.2f} MiB",
         )
 

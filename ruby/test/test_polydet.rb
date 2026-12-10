@@ -3,14 +3,14 @@
 require "fileutils"
 require "minitest/autorun"
 require "polydet"
+require "tmpdir"
 
 class TestPolyDet < Minitest::Test
-  SANDBOX_DIR = "/dev/shm/polydet_1gb_test_sandbox"
   TEST_ARENA_BYTES = 4 * 1024 * 1024 # 4 MiB (strictly <= 16 MiB sandbox budget)
   TEST_RING_CAP = 64
 
   def setup
-    FileUtils.mkdir_p(SANDBOX_DIR)
+    @sandbox_dir = create_sandbox_dir
     @counter = 0
     @arenas = []
     @arena_paths = []
@@ -30,11 +30,22 @@ class TestPolyDet < Minitest::Test
     @trace_paths.each do |path|
       File.delete(path) if File.exist?(path)
     end
+    FileUtils.rm_rf(@sandbox_dir) if @sandbox_dir && Dir.exist?(@sandbox_dir)
+  end
+
+  def create_sandbox_dir
+    if File.directory?("/dev/shm") && File.writable?("/dev/shm")
+      Dir.mktmpdir("polydet_ruby_test_", "/dev/shm")
+    else
+      Dir.mktmpdir("polydet_ruby_test_")
+    end
+  rescue SystemCallError
+    Dir.mktmpdir("polydet_ruby_test_")
   end
 
   def unique_arena_path(label)
     @counter += 1
-    path = "#{SANDBOX_DIR}/ruby_test_#{Process.pid}_#{object_id}_#{@counter}_#{label}.arena"
+    path = File.join(@sandbox_dir, "ruby_test_#{Process.pid}_#{object_id}_#{@counter}_#{label}.arena")
     @arena_paths << path
     PolyDet.unlink(path, missing_ok: true)
     path
@@ -42,7 +53,7 @@ class TestPolyDet < Minitest::Test
 
   def unique_trace_path(label)
     @counter += 1
-    path = "#{SANDBOX_DIR}/ruby_test_#{Process.pid}_#{object_id}_#{@counter}_#{label}.pdtr"
+    path = File.join(@sandbox_dir, "ruby_test_#{Process.pid}_#{object_id}_#{@counter}_#{label}.pdtr")
     @trace_paths << path
     File.delete(path) if File.exist?(path)
     path
@@ -454,5 +465,166 @@ class TestPolyDet < Minitest::Test
     PolyDet::Arena.open(block_path) do |reopened|
       assert_equal 314, reopened.stats.seed
     end
+  end
+
+  def test_zero_dim_scalar_zero_byte_shape_negative_strides_and_overflow
+    arena, = create_arena("shape_validation")
+    arena.register_actor(1, runtime: :ruby)
+
+    scalar = arena.alloc_buffer(nil, actor_id: 1, dtype: :float64, shape: [])
+    assert_equal PolyDet::DType::FLOAT64, scalar.dtype
+    assert_equal [], scalar.shape
+    assert_equal [], scalar.strides
+    assert_equal 8, scalar.size
+    assert_equal 0, scalar.info.ndim
+
+    scalar.write_float64(0, Math::PI)
+    assert_equal Math::PI, scalar.read_float64(0)
+    scalar.publish(actor_id: 1, tag: "scalar_0d")
+    assert scalar.verify_crc
+
+    scalar_convenience = arena.alloc_float64([], actor_id: 1)
+    assert_equal [], scalar_convenience.shape
+    assert_equal 8, scalar_convenience.size
+
+    err = assert_raises(PolyDet::InvalidError) do
+      arena.alloc_buffer(nil, actor_id: 1, dtype: :float64, shape: [0, 4])
+    end
+    assert_equal PolyDet::Status::ERR_INVALID, err.status
+
+    assert_raises(ArgumentError) do
+      arena.alloc_buffer(nil, actor_id: 1, dtype: :float64, shape: [2, 2], strides: [16, -8])
+    end
+
+    assert_raises(ArgumentError) do
+      arena.alloc_buffer(nil, actor_id: 1, dtype: :float64, shape: [1 << 62, 1 << 62])
+    end
+
+    assert_raises(ArgumentError) do
+      arena.alloc_buffer(nil, actor_id: 1, dtype: :uint8, shape: [1 << 63])
+    end
+  end
+
+  def test_verify_crc_on_unpublished_buffer_and_embedded_nul_crc32c
+    arena, = create_arena("verify_crc_unpublished")
+    arena.register_actor(1, runtime: :ruby)
+
+    buf = arena.alloc_bytes(7, actor_id: 1)
+    payload = "abc\x00def".b
+    buf.write_bytes(payload, 0)
+
+    err = assert_raises(PolyDet::InvalidError) { buf.verify_crc }
+    assert_equal PolyDet::Status::ERR_INVALID, err.status
+
+    crc = PolyDet.crc32c("abc\x00def")
+    assert_kind_of Integer, crc
+    refute_equal PolyDet.crc32c("abc"), crc
+    refute_equal PolyDet.crc32c("abc\x00xyz"), crc
+    assert_equal crc, buf.compute_crc32c
+    assert buf.verify_crc(crc)
+
+    buf.publish(actor_id: 1, tag: "nul_bytes")
+    assert buf.verify_crc
+
+    buf.release(actor_id: 1)
+    assert_raises(PolyDet::StaleGenerationError) { buf.verify_crc }
+  end
+
+  def test_reset_cursor_thread_safe_cursors_and_log_event_validation
+    arena, = create_arena("cursor_log_event")
+    arena.register_actor(1, runtime: :ruby)
+    arena.register_actor(2, runtime: :ruby)
+
+    r1 = arena.log_event(actor_id: 1, op: :checkpoint, tag: "chkpt_1", meta: [1, 2])
+    r2 = arena.log_event(actor_id: 1, op: :custom, prev_causal_seq: r1.seq, tag: "custom_2", meta: [3, 4])
+
+    ev1 = arena.read_event(r1.seq)
+    assert_equal 0xFFFF_FFFF, ev1.slot_id
+    assert_equal 0, ev1.generation
+
+    explicit_zero = arena.log_event(actor_id: 1, op: :custom, slot_id: 0, generation: 0, tag: "slot0")
+    assert_equal 0, arena.read_event(explicit_zero.seq).slot_id
+
+    buf = arena.alloc_bytes(32, actor_id: 1)
+    assert_raises(PolyDet::Error) do
+      arena.log_event(
+        actor_id: 1,
+        op: PolyDet::Op::BUF_RELEASE,
+        slot_id: buf.slot_id,
+        generation: buf.generation
+      )
+    end
+
+    consumed = []
+    while (ev = arena.try_consume_next(2))
+      consumed << ev
+    end
+    refute_empty consumed
+    assert_raises(PolyDet::EmptyError) { arena.consume_next(2) }
+
+    assert_equal 0, arena.reset_cursor(2)
+    reconsumed = []
+    while (ev = arena.try_consume_next(2))
+      reconsumed << ev
+    end
+    assert_equal consumed.map(&:seq), reconsumed.map(&:seq)
+
+    arena.reset_cursor(2, r2.seq)
+    partial = []
+    while (ev = arena.try_consume_next(2))
+      partial << ev
+    end
+    assert_equal reconsumed.select { |e| e.seq > r2.seq }.map(&:seq), partial.map(&:seq)
+
+    # Verify internal cursor updates are thread-safe under concurrent consumption.
+    arena.reset_cursor(2, 0)
+    per_thread = [[], []]
+    threads = per_thread.map do |bucket|
+      Thread.new do
+        while (ev = arena.try_consume_next(2))
+          bucket << ev.seq
+        end
+      end
+    end
+    threads.each(&:join)
+    combined = per_thread.flatten.sort
+    assert_equal consumed.map(&:seq), combined
+  end
+
+  def test_fiddle_pointer_safe_after_arena_close_and_gc
+    arena, = create_arena("ptr_lifetime")
+    arena.register_actor(1, runtime: :ruby)
+
+    buf = arena.alloc_bytes(64, actor_id: 1)
+    buf.write_bytes("ALIVE_AFTER_CLOSE", 0)
+    ptr = buf.pointer
+
+    arena.close
+    assert arena.closed?
+    assert_raises(PolyDet::Error) { arena.stats }
+    assert_raises(PolyDet::Error) { arena.reset_cursor(1, 0) }
+    assert_raises(PolyDet::Error) { buf.read_bytes(0, 17) }
+    assert_raises(PolyDet::Error) { buf.pointer }
+
+    GC.start
+    assert_equal "ALIVE_AFTER_CLOSE", ptr[0, 17]
+    ptr[0, 5] = "STILL"
+    assert_equal "STILL_AFTER_CLOSE", ptr[0, 17]
+
+    ephemeral_ptr = allocate_ephemeral_pointer(unique_arena_path("ptr_gc_arena"))
+    GC.start
+    assert_equal "EPHEMERAL_ALIVE", ephemeral_ptr[0, 15]
+    ephemeral_ptr[0, 9] = "STILL_MAP"
+    assert_equal "STILL_MAP_ALIVE", ephemeral_ptr[0, 15]
+  end
+
+  private
+
+  def allocate_ephemeral_pointer(path)
+    arena = PolyDet::Arena.create(path, TEST_ARENA_BYTES, ring_capacity: TEST_RING_CAP, seed: 55)
+    arena.register_actor(1, runtime: :ruby)
+    buf = arena.alloc_bytes(64, actor_id: 1)
+    buf.write_bytes("EPHEMERAL_ALIVE", 0)
+    buf.pointer
   end
 end

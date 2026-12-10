@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import gc
 import os
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
+import polydet
 from polydet import (
     AlreadyExistsError,
     Arena,
@@ -27,16 +31,28 @@ from polydet import (
     SlotState,
     StaleGenerationError,
     Status,
+    VerifyReport,
     crc32c,
     replay_trace_file,
     resolve_library_path,
     verify_arena,
     verify_trace_file,
 )
-from polydet._ffi import ERROR_MAP, default_library_path, ffi
+from polydet._ffi import ERROR_MAP, default_library_path, ffi, get_lib, package_library_path
+from polydet.arena import _ArenaLease
 
-SANDBOX_DIR = Path("/dev/shm/polydet_1gb_test_sandbox")
 MAX_TEST_ARENA_BYTES = 16 * 1024 * 1024  # 16 MiB strict cap
+
+
+def _create_test_sandbox() -> tempfile.TemporaryDirectory[str]:
+    """Create a per-test directory under /dev/shm when writable, else default tempdir."""
+    shm_dir = Path("/dev/shm")
+    if shm_dir.is_dir() and os.access(shm_dir, os.W_OK | os.X_OK):
+        try:
+            return tempfile.TemporaryDirectory(prefix="polydet_py_test_", dir=str(shm_dir))
+        except OSError:
+            pass
+    return tempfile.TemporaryDirectory(prefix="polydet_py_test_")
 
 
 class TestFFISchemaAndErrors(unittest.TestCase):
@@ -47,6 +63,10 @@ class TestFFISchemaAndErrors(unittest.TestCase):
         self.assertEqual(ffi.sizeof("pd_event_t"), 128)
         self.assertEqual(ffi.sizeof("pd_arena_stats_t"), 80)
         self.assertEqual(ffi.sizeof("pd_verify_report_t"), 168)
+
+    def test_py_typed_marker_present(self) -> None:
+        marker = Path(polydet.__file__).resolve().parent / "py.typed"
+        self.assertTrue(marker.is_file())
 
     def test_error_hierarchy_completeness(self) -> None:
         expected = {
@@ -75,12 +95,84 @@ class TestFFISchemaAndErrors(unittest.TestCase):
                 Path("/tmp/custom_polydet_override.so").resolve(),
             )
             os.environ.pop("POLYDET_LIB", None)
-            self.assertEqual(resolve_library_path(), default_library_path())
+            pkg_lib = package_library_path()
+            expected = pkg_lib if pkg_lib.is_file() else default_library_path()
+            self.assertEqual(resolve_library_path(), expected)
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                fake_pkg_lib = Path(tmpdir) / "libpolydet.so"
+                fake_pkg_lib.write_bytes(b"")
+                with mock.patch("polydet._ffi.package_library_path", return_value=fake_pkg_lib):
+                    self.assertEqual(resolve_library_path(), fake_pkg_lib)
+                    self.assertEqual(
+                        resolve_library_path("/tmp/explicit.so"),
+                        Path("/tmp/explicit.so").resolve(),
+                    )
         finally:
             if prev is not None:
                 os.environ["POLYDET_LIB"] = prev
             else:
                 os.environ.pop("POLYDET_LIB", None)
+
+    def test_verify_report_from_cdata_hash_consistency(self) -> None:
+        c_report = ffi.new("pd_verify_report_t*")
+        c_report.event_count = 4
+        c_report.causal_edges_checked = 2
+        c_report.buffers_checked = 1
+        c_report.final_state_hash = 0x1111222233334444
+        c_report.status = 0
+
+        rep_ok = VerifyReport.from_cdata(c_report[0], 0, replayed_events=4, override_hash=0xAAAA)
+        self.assertTrue(rep_ok.ok)
+        self.assertEqual(rep_ok.final_state_hash, 0xAAAA)
+
+        rep_ok_zero = VerifyReport.from_cdata(c_report[0], 0, replayed_events=0, override_hash=0)
+        self.assertTrue(rep_ok_zero.ok)
+        self.assertEqual(rep_ok_zero.final_state_hash, 0)
+
+        c_report.status = int(Status.ERR_CORRUPT)
+        rep_fail = VerifyReport.from_cdata(
+            c_report[0],
+            int(Status.ERR_CORRUPT),
+            replayed_events=2,
+            override_hash=0,
+        )
+        self.assertFalse(rep_fail.ok)
+        self.assertEqual(rep_fail.final_state_hash, 0x1111222233334444)
+
+        c_report.status = 0
+        rep_fail_rc = VerifyReport.from_cdata(
+            c_report[0],
+            int(Status.ERR_CORRUPT),
+            replayed_events=2,
+            override_hash=0x9999,
+        )
+        self.assertFalse(rep_fail_rc.ok)
+        self.assertEqual(rep_fail_rc.final_state_hash, 0x1111222233334444)
+
+    def test_arena_lease_deferred_close(self) -> None:
+        closed_ptrs: list[object] = []
+        sentinel = object()
+        lease = _ArenaLease(sentinel, closed_ptrs.append)
+
+        self.assertFalse(lease.is_closed)
+        self.assertIs(lease.acquire_view(), sentinel)
+        self.assertIs(lease.acquire_view(), sentinel)
+
+        lease.close_logical()
+        self.assertTrue(lease.is_closed)
+        self.assertEqual(closed_ptrs, [])
+        with self.assertRaises(PolyDetError):
+            lease.ensure_open()
+        with self.assertRaises(PolyDetError):
+            lease.acquire_view()
+
+        lease.release_view()
+        self.assertEqual(closed_ptrs, [])
+        lease.release_view()
+        self.assertEqual(closed_ptrs, [sentinel])
+        lease.close_logical()
+        self.assertEqual(closed_ptrs, [sentinel])
 
 
 class TestPolyDetArena(unittest.TestCase):
@@ -89,7 +181,8 @@ class TestPolyDetArena(unittest.TestCase):
     _counter = 0
 
     def setUp(self) -> None:
-        SANDBOX_DIR.mkdir(parents=True, exist_ok=True)
+        self._sandbox_tmp = _create_test_sandbox()
+        self._sandbox_dir = Path(self._sandbox_tmp.name)
         self._arenas: list[Arena] = []
         self._arena_paths: list[Path] = []
         self._temp_files: list[Path] = []
@@ -114,17 +207,21 @@ class TestPolyDetArena(unittest.TestCase):
                 tpath.unlink(missing_ok=True)
             except Exception:
                 pass
+        try:
+            self._sandbox_tmp.cleanup()
+        except Exception:
+            pass
 
     def _new_arena_path(self, label: str) -> Path:
         TestPolyDetArena._counter += 1
-        path = SANDBOX_DIR / f"py_test_{os.getpid()}_{TestPolyDetArena._counter}_{label}.pd"
+        path = self._sandbox_dir / f"py_test_{os.getpid()}_{TestPolyDetArena._counter}_{label}.pd"
         path.unlink(missing_ok=True)
         self._arena_paths.append(path)
         return path
 
     def _new_trace_path(self, label: str) -> Path:
         TestPolyDetArena._counter += 1
-        path = SANDBOX_DIR / f"py_test_{os.getpid()}_{TestPolyDetArena._counter}_{label}.pdtr"
+        path = self._sandbox_dir / f"py_test_{os.getpid()}_{TestPolyDetArena._counter}_{label}.pdtr"
         path.unlink(missing_ok=True)
         self._temp_files.append(path)
         return path
@@ -168,7 +265,7 @@ class TestPolyDetArena(unittest.TestCase):
             arena.stats()
 
         with self.assertRaises(NotFoundError):
-            Arena.open(SANDBOX_DIR / f"nonexistent_{os.getpid()}.pd")
+            Arena.open(self._sandbox_dir / f"nonexistent_{os.getpid()}.pd")
 
     def test_zero_copy_numpy_mutation_and_multi_handle_visibility(self) -> None:
         arena, path = self._create_arena("zerocopy", arena_bytes=4 * 1024 * 1024)
@@ -451,6 +548,151 @@ class TestPolyDetArena(unittest.TestCase):
         arena.register_actor(1, Runtime.PYTHON)
         with self.assertRaises(OutOfMemoryError):
             arena.alloc_bytes(1, 8 * 1024 * 1024)
+
+    def test_numpy_and_slice_survive_arena_close_and_temp_arena_gc(self) -> None:
+        path = self._new_arena_path("numpy_lease")
+        expected = np.arange(12, dtype=np.float64).reshape(4, 3) * 1.5
+        with Arena.create(path, arena_bytes=2 * 1024 * 1024, ring_capacity=64) as arena:
+            arena.register_actor(1, Runtime.PYTHON)
+            buf = arena.alloc_array(1, (4, 3), dtype=np.float64)
+            arr = buf.as_numpy()
+            arr[:] = expected
+            slot_id, generation = buf.slot_id, buf.generation
+
+        self.assertTrue(arena.is_closed)
+        with self.assertRaises(PolyDetError):
+            arena.stats()
+        with self.assertRaises(PolyDetError):
+            buf.as_numpy()
+        with self.assertRaises(PolyDetError):
+            buf.as_memoryview()
+        with self.assertRaises(PolyDetError):
+            buf.crc32c()
+
+        np.testing.assert_array_equal(arr, expected)
+        arr[0, 0] = -42.25
+        self.assertEqual(arr[0, 0], -42.25)
+
+        arr_slice = arr[1:3, :]
+        del buf, arr
+        gc.collect()
+        np.testing.assert_array_equal(arr_slice, expected[1:3, :])
+        self.assertEqual(arena._lease._live_views, 1)
+        del arr_slice
+        gc.collect()
+        self.assertEqual(arena._lease._live_views, 0)
+        self.assertIsNone(arena._lease._ptr)
+
+        arr_temp = Arena.open(path).open_buffer(slot_id, generation, acquire=False).as_numpy()
+        gc.collect()
+        self.assertEqual(arr_temp[0, 0], -42.25)
+        np.testing.assert_array_equal(arr_temp[1:3, :], expected[1:3, :])
+        del arr_temp
+        gc.collect()
+
+    def test_memoryview_and_slice_survive_arena_close_and_temp_arena_gc(self) -> None:
+        path = self._new_arena_path("mv_lease")
+        payload = bytes((i * 11 + 5) & 0xFF for i in range(32))
+        with Arena.create(path, arena_bytes=2 * 1024 * 1024, ring_capacity=64) as arena:
+            arena.register_actor(1, Runtime.PYTHON)
+            buf = arena.alloc_bytes(1, len(payload))
+            mv = buf.as_memoryview()
+            mv[:] = payload
+            slot_id, generation = buf.slot_id, buf.generation
+
+        self.assertTrue(arena.is_closed)
+        self.assertEqual(bytes(mv), payload)
+        mv_slice = mv[8:20]
+        del buf, mv
+        gc.collect()
+        self.assertEqual(bytes(mv_slice), payload[8:20])
+        self.assertEqual(arena._lease._live_views, 1)
+        del mv_slice
+        gc.collect()
+        self.assertEqual(arena._lease._live_views, 0)
+        self.assertIsNone(arena._lease._ptr)
+
+        mv_temp = Arena.open(path).open_buffer(slot_id, generation, acquire=False).as_memoryview()
+        gc.collect()
+        self.assertEqual(bytes(mv_temp), payload)
+        del mv_temp
+        gc.collect()
+
+    def test_as_numpy_and_alloc_array_edge_cases(self) -> None:
+        arena, _ = self._create_arena("edge_cases", arena_bytes=2 * 1024 * 1024)
+        arena.register_actor(1, Runtime.PYTHON)
+
+        misaligned = arena.alloc_bytes(1, 10, dtype=DType.INT32)
+        with self.assertRaises(InvalidArgumentError):
+            misaligned.as_numpy()
+        arena.release(misaligned, 1)
+
+        with self.assertRaises(InvalidArgumentError):
+            arena.alloc_array(1, (0,))
+        with self.assertRaises(InvalidArgumentError):
+            arena.alloc_array(1, (2, 0, 3))
+        with self.assertRaises(InvalidArgumentError):
+            arena.alloc_array(1, (1 << 63,), dtype=np.uint8)
+        with self.assertRaises(InvalidArgumentError):
+            arena.alloc_array(1, (1 << 62, 1 << 62), dtype=np.float64)
+        with self.assertRaises(InvalidArgumentError):
+            arena.alloc_array(1, (2, 1 << 61), dtype=np.float64)
+        with self.assertRaises(InvalidArgumentError):
+            arena.alloc_bytes(1, 1 << 64)
+        with self.assertRaises(InvalidArgumentError):
+            arena.alloc_bytes(1, 1 << 63, dtype=DType.BYTES)
+
+        # Zero-stride broadcast buffer allocated directly via C pd_buf_alloc
+        lib = get_lib()
+        c_shape = ffi.new("int64_t[4]", [3, 4, 0, 0])
+        c_strides = ffi.new("int64_t[4]", [0, 0, 0, 0])
+        out_slot = ffi.new("uint32_t*")
+        out_gen = ffi.new("uint32_t*")
+        rc = lib.pd_buf_alloc(
+            arena._ensure_open(),
+            1,
+            int(Runtime.PYTHON),
+            4,
+            int(DType.INT32),
+            2,
+            c_shape,
+            c_strides,
+            out_slot,
+            out_gen,
+        )
+        self.assertEqual(rc, Status.OK)
+        bcast = arena.open_buffer(int(out_slot[0]), int(out_gen[0]), acquire=False)
+        mv = bcast.as_memoryview()
+        mv[:] = np.int32(42).tobytes()
+        del mv
+        arr_bcast = bcast.as_numpy()
+        self.assertEqual(arr_bcast.shape, (3, 4))
+        self.assertEqual(arr_bcast.strides, (0, 0))
+        np.testing.assert_array_equal(arr_bcast, np.full((3, 4), 42, dtype=np.int32))
+        del arr_bcast
+        arena.release(bcast, 1)
+
+    def test_log_event_default_slot_id_and_forged_lifecycle_rejected(self) -> None:
+        arena, _ = self._create_arena("log_event", arena_bytes=2 * 1024 * 1024)
+        arena.register_actor(1, Runtime.PYTHON)
+
+        seq_ckpt, _ = arena.log_event(1, Op.CHECKPOINT, tag="ckpt_default")
+        ev_ckpt = arena.read_event(seq_ckpt)
+        self.assertEqual(ev_ckpt.slot_id, 0xFFFFFFFF)
+        self.assertEqual(ev_ckpt.generation, 0)
+
+        seq_custom, _ = arena.log_event(1, Op.CUSTOM, tag="custom_default")
+        ev_custom = arena.read_event(seq_custom)
+        self.assertEqual(ev_custom.slot_id, 0xFFFFFFFF)
+        self.assertEqual(ev_custom.generation, 0)
+
+        with self.assertRaises(InvalidArgumentError):
+            arena.log_event(1, Op.CUSTOM, generation=1)
+
+        with self.assertRaises(InvalidArgumentError):
+            arena.log_event(1, Op.BUF_ALLOC, slot_id=0, generation=1)
+        with self.assertRaises(InvalidArgumentError):
+            arena.log_event(1, Op.BUF_RELEASE, slot_id=0, generation=1)
 
 
 if __name__ == "__main__":

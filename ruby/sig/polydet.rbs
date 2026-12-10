@@ -486,6 +486,8 @@ module PolyDet
 
     def buffer_info: (Integer slot_id) -> BufferDesc
     def data_pointer: (Integer slot_id, Integer generation) -> _BufferPointer
+    def with_data_pointer: [T] (Integer slot_id, Integer generation) { (_BufferPointer) -> T } -> T
+                         | (Integer slot_id, Integer generation) -> _BufferPointer
     def buffer: (Integer slot_id, Integer generation, ?actor_id: Integer, ?runtime: runtime_arg) -> Buffer
     def acquire: (Integer slot_id, Integer generation) -> Buffer
     def release: (
@@ -524,13 +526,15 @@ module PolyDet
       ?runtime: runtime_arg
     ) -> Event?
 
+    def reset_cursor: (Integer actor_id, ?Integer seq) -> Integer
+
     def verify_crc: (Integer slot_id, Integer generation, ?Integer? expected_crc) -> bool
 
     def log_event: (
       ?actor_id: Integer,
       ?runtime: runtime_arg,
       ?op: op_arg,
-      ?slot_id: Integer,
+      ?slot_id: Integer?,
       ?generation: Integer,
       ?prev_causal_seq: causal_seq_arg,
       ?tag: String?,

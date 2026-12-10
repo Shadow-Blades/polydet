@@ -12,7 +12,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define SANDBOX_DIR "/dev/shm/polydet_1gb_test_sandbox"
+static char g_test_dir[64];
 
 #define CHECK(expr) do { \
     if (!(expr)) { \
@@ -30,16 +30,42 @@
     } \
 } while (0)
 
-static void ensure_sandbox_dir(void) {
-    (void)mkdir(SANDBOX_DIR, 0755);
+static void ensure_test_dir(void) {
+    if (access("/dev/shm", W_OK | X_OK) == 0) {
+        snprintf(g_test_dir, sizeof(g_test_dir), "/dev/shm/polydet_c_test_XXXXXX");
+    } else {
+        snprintf(g_test_dir, sizeof(g_test_dir), "/tmp/polydet_c_test_XXXXXX");
+    }
+    CHECK(mkdtemp(g_test_dir) != NULL);
+}
+
+static void cleanup_test_dir(void) {
+    if (g_test_dir[0] != '\0') {
+        (void)rmdir(g_test_dir);
+    }
 }
 
 static void make_arena_path(char* buf, size_t sz, const char* tag) {
-    snprintf(buf, sz, "%s/test_c_core_%ld_%s.arena", SANDBOX_DIR, (long)getpid(), tag);
+    snprintf(buf, sz, "%s/test_c_core_%ld_%s.arena", g_test_dir, (long)getpid(), tag);
 }
 
 static void make_trace_path(char* buf, size_t sz, const char* tag) {
-    snprintf(buf, sz, "%s/test_c_core_%ld_%s.trace", SANDBOX_DIR, (long)getpid(), tag);
+    snprintf(buf, sz, "%s/test_c_core_%ld_%s.trace", g_test_dir, (long)getpid(), tag);
+}
+
+static uint32_t ref_crc32c_bitwise(const uint8_t* data, size_t len) {
+    if (len == 0u || !data) {
+        return 0u;
+    }
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; b++) {
+            uint32_t mask = (uint32_t)(-(int32_t)(crc & 1u));
+            crc = (crc >> 1) ^ (0x82F63B78u & mask);
+        }
+    }
+    return crc ^ 0xFFFFFFFFu;
 }
 
 static void test_crc_and_prng(void) {
@@ -48,6 +74,16 @@ static void test_crc_and_prng(void) {
     CHECK(c == 0xE3069283u);
     CHECK(pd_crc32c("", 0) == 0u);
     CHECK(pd_crc32c(NULL, 0) == 0u);
+
+    uint8_t sample[160];
+    for (size_t i = 0; i < sizeof(sample); i++) {
+        sample[i] = (uint8_t)((i * 37u + 13u) & 0xFFu);
+    }
+    for (size_t off = 0; off < 16; off++) {
+        for (size_t len = 0; len <= 130; len++) {
+            CHECK(pd_crc32c(sample + off, len) == ref_crc32c_bitwise(sample + off, len));
+        }
+    }
 
     uint64_t s1 = 0x123456789ABCDEF0ULL;
     uint64_t s2 = 0x123456789ABCDEF0ULL;
@@ -359,7 +395,7 @@ static void test_multiprocess_fork_and_robust_lock(void) {
         int32_t cerr = PD_OK;
         pd_arena_t* ca = pd_arena_open(path, &cerr);
         if (!ca || cerr != PD_OK) _exit(20);
-        if (pd_lock(ca) != PD_OK) _exit(21);
+        if (pthread_mutex_lock(&ca->hdr->lock) != 0) _exit(21);
         _exit(0); /* intentionally exit while holding process-shared robust mutex */
     }
     CHECK(waitpid(dead_owner, &status, 0) == dead_owner);
@@ -585,12 +621,95 @@ static void test_trace_export_replay_and_tampering(void) {
     copy_and_tamper(trace_ok, trace_bad, ev2_off + offsetof(pd_event_t, generation), 0x02u, false);
     CHECK(pd_trace_verify_file(trace_bad, &rep) == PD_ERR_STALE_GEN);
 
-    /* 8. Truncated file -> PD_ERR_CORRUPT */
+    /* 8. Tamper reserved bytes -> PD_ERR_CORRUPT */
+    copy_and_tamper(trace_ok, trace_bad, ev2_off + offsetof(pd_event_t, reserved), 0x42u, false);
+    CHECK(pd_trace_verify_file(trace_bad, &rep) == PD_ERR_CORRUPT);
+    CHECK(rep.first_bad_index == 2u);
+
+    /* 9. Truncated file -> PD_ERR_CORRUPT */
     copy_and_tamper(trace_ok, trace_bad, 0u, 0u, true);
     CHECK(pd_trace_verify_file(trace_bad, &rep) == PD_ERR_CORRUPT);
 
     (void)unlink(trace_ok);
     (void)unlink(trace_bad);
+}
+
+static void test_hardened_validation_and_atomicity(void) {
+    printf("[test] hardened validation, release atomicity & EOWNERDEAD check...\n");
+    char path[256];
+    make_arena_path(path, sizeof(path), "hardened");
+    (void)pd_arena_unlink(path);
+
+    int32_t err = PD_OK;
+    pd_arena_t* arena = pd_arena_create(path, 2u * 1024u * 1024u, 64u, 888ULL, &err);
+    CHECK(arena != NULL && err == PD_OK);
+
+    /* Shape vs size mismatch, negative stride, and valid zero-stride broadcast */
+    uint32_t s = 0, g = 0;
+    int64_t big_shape[2] = { 1000, 1000 };
+    CHECK(pd_buf_alloc(arena, 1u, PD_RUNTIME_C, 8ULL, PD_DTYPE_FLOAT64, 2u, big_shape, NULL, &s, &g) == PD_ERR_INVALID);
+    int64_t bcast_shape[2] = { 4, 4 };
+    int64_t neg_strides[2] = { -8, 8 };
+    int64_t zero_strides[2] = { 0, 0 };
+    CHECK(pd_buf_alloc(arena, 1u, PD_RUNTIME_C, 64ULL, PD_DTYPE_FLOAT64, 2u, bcast_shape, neg_strides, &s, &g) == PD_ERR_INVALID);
+    CHECK_OK(pd_buf_alloc(arena, 1u, PD_RUNTIME_C, 8ULL, PD_DTYPE_FLOAT64, 2u, bcast_shape, zero_strides, &s, &g));
+    CHECK_OK(pd_buf_release(arena, 1u, PD_RUNTIME_C, s, g, 0ULL, NULL));
+
+    /* pd_log_event must reject forged lifecycle ops & BUF_CONSUME without generation */
+    CHECK(pd_log_event(arena, 1u, PD_RUNTIME_C, PD_OP_ARENA_INIT, UINT32_MAX, 0u, 0ULL, "x", NULL, NULL, NULL) == PD_ERR_INVALID);
+    CHECK(pd_log_event(arena, 1u, PD_RUNTIME_C, PD_OP_BUF_ALLOC, 0u, 0u, 0ULL, "x", NULL, NULL, NULL) == PD_ERR_INVALID);
+    CHECK(pd_log_event(arena, 1u, PD_RUNTIME_C, PD_OP_BUF_PUBLISH, 0u, 0u, 0ULL, "x", NULL, NULL, NULL) == PD_ERR_INVALID);
+    CHECK(pd_log_event(arena, 1u, PD_RUNTIME_C, PD_OP_BUF_RELEASE, 0u, 0u, 0ULL, "x", NULL, NULL, NULL) == PD_ERR_INVALID);
+    CHECK(pd_log_event(arena, 1u, PD_RUNTIME_C, PD_OP_BUF_CONSUME, 0u, 0u, 0ULL, "x", NULL, NULL, NULL) == PD_ERR_INVALID);
+
+    /* Validate header catches oversized ring_capacity and data_offset u64 wraparound */
+    pd_arena_stats_t hdr_st;
+    uint32_t orig_rcap = arena->hdr->ring_capacity;
+    arena->hdr->ring_capacity = 1048576u;
+    CHECK(pd_arena_stats(arena, &hdr_st) == PD_ERR_CORRUPT);
+    arena->hdr->ring_capacity = orig_rcap;
+
+    uint64_t orig_doff = arena->hdr->data_offset;
+    arena->hdr->data_offset = UINT64_MAX - 100ULL;
+    CHECK(pd_arena_stats(arena, &hdr_st) == PD_ERR_CORRUPT);
+    arena->hdr->data_offset = orig_doff;
+    CHECK_OK(pd_arena_stats(arena, &hdr_st));
+
+    /* Failed pd_buf_release (corrupt causal parent) must NOT mutate refcount or corrupt heap */
+    CHECK_OK(pd_buf_alloc(arena, 1u, PD_RUNTIME_C, 64ULL, PD_DTYPE_BYTES, 0u, NULL, NULL, &s, &g));
+    uint64_t target_seq = 0ULL;
+    CHECK_OK(pd_log_event(arena, 1u, PD_RUNTIME_C, PD_OP_CUSTOM, UINT32_MAX, 0u, 0ULL, "target", NULL, &target_seq, NULL));
+    uint64_t tidx = (target_seq - 1ULL) & ((uint64_t)arena->hdr->ring_capacity - 1ULL);
+    uint64_t saved_seq = arena->ring[tidx].seq;
+    arena->ring[tidx].seq = 999999ULL;
+    CHECK(pd_buf_release(arena, 1u, PD_RUNTIME_C, s, g, target_seq, NULL) == PD_ERR_CORRUPT);
+    pd_buf_desc_t desc;
+    CHECK_OK(pd_buf_info(arena, s, &desc));
+    CHECK(desc.refcount == 1u && desc.state == PD_SLOT_ALLOCATED);
+    CHECK_OK(pd_arena_verify_heap(arena));
+    arena->ring[tidx].seq = saved_seq;
+    CHECK_OK(pd_buf_release(arena, 1u, PD_RUNTIME_C, s, g, target_seq, NULL));
+
+    /* EOWNERDEAD recovery must flag PD_ERR_CORRUPT if dying owner left heap corrupted */
+    pid_t bad_owner = fork();
+    CHECK(bad_owner >= 0);
+    if (bad_owner == 0) {
+        int32_t cerr = PD_OK;
+        pd_arena_t* ca = pd_arena_open(path, &cerr);
+        if (!ca || cerr != PD_OK) _exit(20);
+        if (pthread_mutex_lock(&ca->hdr->lock) != 0) _exit(21);
+        ca->hdr->data_used = 123456ULL; /* simulate torn heap update mid-mutation */
+        _exit(0);
+    }
+    int status = 0;
+    CHECK(waitpid(bad_owner, &status, 0) == bad_owner);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(pd_arena_verify_heap(arena) == PD_ERR_CORRUPT);
+    pd_arena_stats_t st;
+    CHECK(pd_arena_stats(arena, &st) == PD_ERR_CORRUPT);
+
+    pd_arena_close(arena);
+    CHECK_OK(pd_arena_unlink(path));
 }
 
 typedef struct thread_worker_arg {
@@ -695,7 +814,7 @@ static void test_edge_cases_and_multithread_stress(void) {
 }
 
 int main(void) {
-    ensure_sandbox_dir();
+    ensure_test_dir();
     test_crc_and_prng();
     test_arena_lifecycle_and_naming();
     test_heap_coalescing_and_strides();
@@ -705,6 +824,8 @@ int main(void) {
     test_ring_wraparound_overflow();
     test_trace_export_replay_and_tampering();
     test_edge_cases_and_multithread_stress();
+    test_hardened_validation_and_atomicity();
+    cleanup_test_dir();
     printf("ALL C CORE TESTS PASSED!\n");
     return 0;
 }

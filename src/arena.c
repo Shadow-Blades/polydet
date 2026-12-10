@@ -95,6 +95,32 @@ static int32_t pd_dtype_elem_size(uint32_t dtype, int64_t* out_elem_size) {
     }
 }
 
+int32_t pd_lock(pd_arena_t* arena) {
+    if (!arena || !arena->hdr) {
+        return PD_ERR_INVALID;
+    }
+    int rc = pthread_mutex_lock(&arena->hdr->lock);
+    if (rc == 0) {
+        return PD_OK;
+    }
+    if (rc == EOWNERDEAD) {
+        if (pd_verify_heap_locked(arena) != PD_OK) {
+            /* Unlock without marking consistent -> transitions mutex to ENOTRECOVERABLE */
+            (void)pthread_mutex_unlock(&arena->hdr->lock);
+            return PD_ERR_CORRUPT;
+        }
+        if (pthread_mutex_consistent(&arena->hdr->lock) != 0) {
+            (void)pthread_mutex_unlock(&arena->hdr->lock);
+            return PD_ERR_CORRUPT;
+        }
+        return PD_OK;
+    }
+    if (rc == ENOTRECOVERABLE) {
+        return PD_ERR_CORRUPT;
+    }
+    return PD_ERR_IO;
+}
+
 int32_t pd_arena_validate_hdr(const pd_arena_t* arena) {
     if (!arena || !arena->hdr || !arena->base) {
         return PD_ERR_INVALID;
@@ -111,8 +137,32 @@ int32_t pd_arena_validate_hdr(const pd_arena_t* arena) {
         (hdr->ring_capacity & (hdr->ring_capacity - 1u)) != 0u) {
         return PD_ERR_CORRUPT;
     }
-    if (hdr->arena_bytes > arena->mapped_bytes ||
-        hdr->data_offset + hdr->data_capacity > hdr->arena_bytes) {
+    if (hdr->arena_bytes < sizeof(pd_arena_header_t) || hdr->arena_bytes > arena->mapped_bytes) {
+        return PD_ERR_CORRUPT;
+    }
+
+    uint64_t slots_bytes = (uint64_t)PD_MAX_SLOTS * sizeof(pd_buf_desc_t);
+    if (hdr->slots_offset < sizeof(pd_arena_header_t) ||
+        (hdr->slots_offset % PD_HEAP_ALIGN) != 0 ||
+        hdr->slots_offset > hdr->arena_bytes ||
+        slots_bytes > hdr->arena_bytes - hdr->slots_offset) {
+        return PD_ERR_CORRUPT;
+    }
+
+    uint64_t ring_bytes = (uint64_t)hdr->ring_capacity * sizeof(pd_event_t);
+    if (hdr->ring_offset < hdr->slots_offset + slots_bytes ||
+        (hdr->ring_offset % 16ULL) != 0 ||
+        hdr->ring_offset > hdr->arena_bytes ||
+        ring_bytes > hdr->arena_bytes - hdr->ring_offset) {
+        return PD_ERR_CORRUPT;
+    }
+
+    if (hdr->data_offset < hdr->ring_offset + ring_bytes ||
+        (hdr->data_offset % PD_HEAP_ALIGN) != 0 ||
+        hdr->data_capacity < PD_MIN_HEAP_BYTES ||
+        (hdr->data_capacity % PD_HEAP_ALIGN) != 0 ||
+        hdr->data_offset > hdr->arena_bytes ||
+        hdr->data_capacity > hdr->arena_bytes - hdr->data_offset) {
         return PD_ERR_CORRUPT;
     }
     return PD_OK;
@@ -196,13 +246,13 @@ static int32_t pd_heap_alloc_locked(
     return (rel_off == hdr->data_capacity) ? PD_ERR_NOMEM : PD_ERR_CORRUPT;
 }
 
-static int32_t pd_heap_free_locked(
-    pd_arena_t* arena,
+static int32_t pd_heap_can_free_locked(
+    const pd_arena_t* arena,
     uint64_t payload_arena_off,
     uint32_t expected_slot_id
 ) {
-    pd_arena_header_t* hdr = arena->hdr;
-    uint8_t* data_base = arena->base + hdr->data_offset;
+    const pd_arena_header_t* hdr = arena->hdr;
+    const uint8_t* data_base = arena->base + hdr->data_offset;
 
     if (payload_arena_off < hdr->data_offset + sizeof(pd_heap_block_t) ||
         payload_arena_off >= hdr->data_offset + hdr->data_capacity) {
@@ -214,18 +264,63 @@ static int32_t pd_heap_free_locked(
         return PD_ERR_CORRUPT;
     }
 
-    pd_heap_block_t* blk = pd_heap_block_at(data_base, rel_off);
+    const pd_heap_block_t* blk = (const pd_heap_block_t*)(const void*)(data_base + rel_off);
     if (blk->magic != PD_BLOCK_MAGIC || pd_heap_is_free(blk) ||
         blk->slot_id != (uint64_t)expected_slot_id ||
         blk->block_size < sizeof(pd_heap_block_t) + PD_HEAP_ALIGN ||
         (blk->block_size % PD_HEAP_ALIGN) != 0 ||
-        rel_off + blk->block_size > hdr->data_capacity) {
+        blk->block_size > hdr->data_capacity - rel_off ||
+        hdr->data_used < blk->block_size) {
         return PD_ERR_CORRUPT;
     }
 
-    if (hdr->data_used < blk->block_size) {
-        return PD_ERR_CORRUPT;
+    uint64_t next_rel = rel_off + blk->block_size;
+    if (next_rel < hdr->data_capacity) {
+        const pd_heap_block_t* next_blk = (const pd_heap_block_t*)(const void*)(data_base + next_rel);
+        if (next_blk->magic != PD_BLOCK_MAGIC) {
+            return PD_ERR_CORRUPT;
+        }
+        if (pd_heap_is_free(next_blk)) {
+            if (next_blk->block_size > hdr->data_capacity - next_rel) {
+                return PD_ERR_CORRUPT;
+            }
+            uint64_t after_rel = next_rel + next_blk->block_size;
+            if (after_rel < hdr->data_capacity) {
+                const pd_heap_block_t* after_blk = (const pd_heap_block_t*)(const void*)(data_base + after_rel);
+                if (after_blk->magic != PD_BLOCK_MAGIC) {
+                    return PD_ERR_CORRUPT;
+                }
+            }
+        }
     }
+
+    if (blk->prev_size > 0) {
+        if (blk->prev_size > rel_off || (blk->prev_size % PD_HEAP_ALIGN) != 0) {
+            return PD_ERR_CORRUPT;
+        }
+        const pd_heap_block_t* prev_blk = (const pd_heap_block_t*)(const void*)(data_base + rel_off - blk->prev_size);
+        if (prev_blk->magic != PD_BLOCK_MAGIC) {
+            return PD_ERR_CORRUPT;
+        }
+    }
+    return PD_OK;
+}
+
+static int32_t pd_heap_free_locked(
+    pd_arena_t* arena,
+    uint64_t payload_arena_off,
+    uint32_t expected_slot_id
+) {
+    int32_t check_rc = pd_heap_can_free_locked(arena, payload_arena_off, expected_slot_id);
+    if (check_rc != PD_OK) {
+        return check_rc;
+    }
+
+    pd_arena_header_t* hdr = arena->hdr;
+    uint8_t* data_base = arena->base + hdr->data_offset;
+    uint64_t rel_off = payload_arena_off - hdr->data_offset - sizeof(pd_heap_block_t);
+    pd_heap_block_t* blk = pd_heap_block_at(data_base, rel_off);
+
     hdr->data_used -= blk->block_size;
     hdr->free_bytes += blk->block_size;
 
@@ -281,7 +376,7 @@ static int32_t pd_heap_free_locked(
     return PD_OK;
 }
 
-static int32_t pd_verify_heap_locked(pd_arena_t* arena) {
+int32_t pd_verify_heap_locked(pd_arena_t* arena) {
     int32_t vrc = pd_arena_validate_hdr(arena);
     if (vrc != PD_OK) {
         return vrc;
@@ -427,6 +522,14 @@ pd_arena_t* pd_arena_create(
         close(fd);
         (void)pd_unlink_backing(resolved_path, is_shm);
         if (out_err) *out_err = pd_errno_to_status(saved);
+        return NULL;
+    }
+
+    int farc = posix_fallocate(fd, 0, (off_t)arena_bytes);
+    if (farc != 0 && farc != EOPNOTSUPP && farc != EINVAL) {
+        close(fd);
+        (void)pd_unlink_backing(resolved_path, is_shm);
+        if (out_err) *out_err = pd_errno_to_status(farc);
         return NULL;
     }
 
@@ -770,19 +873,53 @@ int32_t pd_buf_alloc(
 
     if (ndim > 0) {
         if (strides) {
+            bool has_zero = false;
             for (uint32_t i = 0; i < ndim; i++) {
+                if (strides[i] < 0) {
+                    return PD_ERR_INVALID;
+                }
+                if (local_shape[i] == 0) {
+                    has_zero = true;
+                }
                 local_strides[i] = strides[i];
+            }
+            if (!has_zero) {
+                uint64_t span = (uint64_t)elem_size;
+                for (uint32_t i = 0; i < ndim; i++) {
+                    uint64_t steps = (uint64_t)(local_shape[i] - 1);
+                    uint64_t st = (uint64_t)local_strides[i];
+                    if (steps > 0 && st > (UINT64_MAX - span) / steps) {
+                        return PD_ERR_INVALID;
+                    }
+                    span += steps * st;
+                }
+                if (span > size) {
+                    return PD_ERR_INVALID;
+                }
             }
         } else {
             int64_t s = elem_size;
+            uint64_t elems = 1ULL;
             for (int i = (int)ndim - 1; i >= 0; i--) {
                 local_strides[i] = s;
                 if (local_shape[i] > 0 && s > INT64_MAX / local_shape[i]) {
                     return PD_ERR_INVALID;
                 }
+                if (local_shape[i] == 0) {
+                    elems = 0ULL;
+                } else if (elems > UINT64_MAX / (uint64_t)local_shape[i]) {
+                    return PD_ERR_INVALID;
+                } else {
+                    elems *= (uint64_t)local_shape[i];
+                }
                 s *= local_shape[i];
             }
+            if (elems > 0 && (uint64_t)elem_size > size / elems) {
+                return PD_ERR_INVALID;
+            }
         }
+    } else if (size < (uint64_t)elem_size) {
+        return PD_ERR_INVALID;
     }
 
     int32_t err = pd_lock(arena);
@@ -853,6 +990,21 @@ int32_t pd_buf_alloc(
     if (err == PD_OK) {
         *out_slot_id = free_slot;
         *out_generation = desc->generation;
+    } else {
+        (void)pd_heap_free_locked(arena, payload_off, free_slot);
+        desc->state = PD_SLOT_FREE;
+        desc->refcount = 0u;
+        desc->dtype = 0u;
+        desc->ndim = 0u;
+        desc->owner_actor_id = 0u;
+        desc->crc32c = 0u;
+        desc->offset = 0ULL;
+        desc->size = 0ULL;
+        memset(desc->shape, 0, sizeof(desc->shape));
+        memset(desc->strides, 0, sizeof(desc->strides));
+        if (arena->hdr->active_slots > 0u) {
+            arena->hdr->active_slots--;
+        }
     }
 
     pd_unlock(arena);
@@ -978,16 +1130,24 @@ int32_t pd_buf_release(
         pd_unlock(arena);
         return PD_ERR_NOENT;
     }
-    if (prev_causal_seq > arena->hdr->total_events) {
+    err = pd_ring_validate_append_locked(arena, prev_causal_seq);
+    if (err != PD_OK) {
         pd_unlock(arena);
-        return PD_ERR_CAUSAL;
+        return err;
     }
 
-    desc->refcount--;
-    uint32_t remaining_refs = desc->refcount;
+    uint32_t remaining_refs = desc->refcount - 1u;
     uint32_t buf_crc = desc->crc32c;
     uint64_t buf_size = desc->size;
     uint64_t buf_offset = desc->offset;
+
+    if (remaining_refs == 0u) {
+        err = pd_heap_can_free_locked(arena, buf_offset, slot_id);
+        if (err != PD_OK) {
+            pd_unlock(arena);
+            return err;
+        }
+    }
 
     uint64_t rel_meta[2] = { (uint64_t)remaining_refs, (remaining_refs == 0u) ? 1ULL : 0ULL };
     err = pd_ring_append_locked(
@@ -1006,20 +1166,25 @@ int32_t pd_buf_release(
         NULL
     );
 
-    if (err == PD_OK && remaining_refs == 0u) {
-        err = pd_heap_free_locked(arena, buf_offset, slot_id);
-        desc->generation = pd_next_generation(desc->generation);
-        desc->state = PD_SLOT_FREE;
-        desc->dtype = 0u;
-        desc->ndim = 0u;
-        desc->owner_actor_id = 0u;
-        desc->crc32c = 0u;
-        desc->offset = 0ULL;
-        desc->size = 0ULL;
-        memset(desc->shape, 0, sizeof(desc->shape));
-        memset(desc->strides, 0, sizeof(desc->strides));
-        if (arena->hdr->active_slots > 0u) {
-            arena->hdr->active_slots--;
+    if (err == PD_OK) {
+        desc->refcount = remaining_refs;
+        if (remaining_refs == 0u) {
+            err = pd_heap_free_locked(arena, buf_offset, slot_id);
+            if (err == PD_OK) {
+                desc->generation = pd_next_generation(desc->generation);
+                desc->state = PD_SLOT_FREE;
+                desc->dtype = 0u;
+                desc->ndim = 0u;
+                desc->owner_actor_id = 0u;
+                desc->crc32c = 0u;
+                desc->offset = 0ULL;
+                desc->size = 0ULL;
+                memset(desc->shape, 0, sizeof(desc->shape));
+                memset(desc->strides, 0, sizeof(desc->strides));
+                if (arena->hdr->active_slots > 0u) {
+                    arena->hdr->active_slots--;
+                }
+            }
         }
     }
 

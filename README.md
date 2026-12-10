@@ -16,9 +16,9 @@ Passing large payloads across language runtimes over HTTP, JSON, Redis, or pipes
 | Failure Mode in Raw Shared Memory | How PolyDet Prevents It |
 | :--- | :--- |
 | **Stale Pointer / ABA Use-After-Free** | Every slot carries a monotonic `generation` counter and atomic-safe `refcount`. Accessing or reusing a released slot raises `StaleGenerationError` (`PD_ERR_STALE_GEN`). |
-| **Silent Bit-Flips / Torn Writes** | `pd_publish` computes a Castagnoli `CRC32C` over the live payload; consumers verify integrity via `pd_verify_buf_crc` (`CorruptDataError` / `PD_ERR_CORRUPT`). |
-| **Cross-Process Lock Deadlocks** | Uses `PTHREAD_PROCESS_SHARED` + `PTHREAD_MUTEX_ROBUST` (`EOWNERDEAD` recovery via `pthread_mutex_consistent`), preventing survivor freezes if a peer crashes mid-operation. |
-| **Unreproducible Multi-Process Races** | Every operation records a global `seq`, Lamport logical timestamp (`lamport_ts`), causal parent (`prev_causal_seq`), and SplitMix64 `state_hash`, exportable to `.pdtr` binary traces for offline deterministic verification and replay. |
+| **Silent Bit-Flips / Torn Writes** | `pd_publish` computes a Castagnoli `CRC32C` (runtime-dispatched `x86_64` SSE4.2 hardware instruction with portable slicing-by-8 C11 fallback) over the live payload; consumers verify integrity via `pd_verify_buf_crc` (`CorruptDataError` / `PD_ERR_CORRUPT`). |
+| **Cross-Process Lock Deadlocks** | Uses `PTHREAD_PROCESS_SHARED` + `PTHREAD_MUTEX_ROBUST`. On `EOWNERDEAD`, PolyDet checks `pd_verify_heap_locked` before calling `pthread_mutex_consistent`; corrupted heaps stay `ENOTRECOVERABLE` and return `PD_ERR_CORRUPT` instead of masking corruption. Note: buffer `refcount`s held by a dead peer are not automatically reclaimed. |
+| **Unreproducible Multi-Process Races** | Every operation records a global `seq`, Lamport logical timestamp (`lamport_ts`), causal parent (`prev_causal_seq`), and SplitMix64 `state_hash`. Retained event metadata (`oldest_retained_seq == 1`, up to `ring_capacity` events, without payloads) can be exported to `.pdtr` binary traces for offline verification of causal, lifecycle, and state-hash invariants. |
 
 ---
 
@@ -52,9 +52,9 @@ A single canonical C11 ABI ([`include/polydet.h`](include/polydet.h)) governs al
 flowchart LR
     Py["Python Process (cffi + NumPy)"] -->|"as_numpy() zero-copy write + pd_publish()"| Arena["Shared Arena (/dev/shm)"]
     Arena -->|"pd_consume_next() + CRC32C verify"| Rb["Ruby Process (Fiddle::Pointer)"]
-    Rb -->|"in-place transform + prev_causal_seq"| Arena
-    Arena -->|"pd_trace_export()"| Trace[".pdtr Causal Trace"]
-    Trace -->|"pd_trace_replay_file()"| Verify["Deterministic Hash & Causal Verifier"]
+    Rb -->|"buf.pointer / alloc_float64 + prev_causal_seq"| Arena
+    Arena -->|"pd_trace_export()"| Trace[".pdtr Event Metadata Trace"]
+    Trace -->|"pd_trace_replay_file()"| Verify["Causal, Lifecycle & State-Hash Verifier"]
 ```
 
 ---
@@ -75,9 +75,10 @@ make all test test-asan
 # Run Python CFFI + NumPy unit tests
 PYTHONPATH=python python3 -m unittest discover -s python/tests -v
 
-# Validate RBS type signatures and run Ruby Fiddle Minitest suite
-rbs -I ruby/sig parse ruby/sig/polydet.rbs
-rbs -I ruby/sig validate --silent
+# Validate RBS type signatures (uses `rbs3.0` on Ubuntu 22.04 if `rbs` is not symlinked) and run Ruby Fiddle Minitest suite
+RBS_BIN=$(command -v rbs3.0 || command -v rbs)
+"$RBS_BIN" -I ruby/sig parse ruby/sig/polydet.rbs
+"$RBS_BIN" -I ruby/sig validate --silent
 ruby -w -Iruby/lib ruby/test/test_polydet.rb -v
 
 # Run cross-process Python <-> Ruby integration suite & benchmark
@@ -120,7 +121,7 @@ PolyDet::Arena.open("/dev/shm/demo.arena") do |arena|
 
   buf = arena.acquire(ev.slot_id, ev.generation)
   arena.verify_crc(ev.slot_id, ev.generation, ev.payload_crc32c)
-  arena.log_event(
+  consume_rec = arena.log_event(
     actor_id: 2,
     runtime: PolyDet::Runtime::RUBY,
     op: PolyDet::Op::BUF_CONSUME,
@@ -130,16 +131,21 @@ PolyDet::Arena.open("/dev/shm/demo.arena") do |arena|
     tag: "rb_ack"
   )
 
-  values = buf.read_float64_array # zero-copy slice read directly from Fiddle::Pointer
-  puts "Received #{values.length} float64 values, first=#{values.first}"
+  ptr = buf.pointer # zero-copy Fiddle::Pointer mapped directly over mmap
+  first = ptr[0, 8].unpack1("d")
+  # Optional: read_float64_array unpacks into a Ruby Array of boxed Float objects
+  values = buf.read_float64_array
+  puts "Received #{values.length} float64 values, first=#{first}"
 
-  buf.release(actor_id: 2, prev_causal_seq: ev.seq)
+  buf.release(actor_id: 2, prev_causal_seq: consume_rec.seq)
 end
 ```
 
+> **Ruby Zero-Copy vs. Array Boxing:** `buf.pointer` returns a zero-copy `Fiddle::Pointer` backed directly by the shared `mmap` region (for raw byte slicing or passing addresses without allocation), whereas `read_float64_array` unpacks the buffer into a Ruby `Array` of `Float` objects.
+
 ### 4. Offline Deterministic Trace Verification & Replay
 
-Traces exported with `arena.export_trace("run.pdtr")` can be verified and replayed from C, Python, or Ruby:
+`arena.export_trace("run.pdtr")` exports retained event metadata from the ring buffer (`oldest_retained_seq == 1`, up to `ring_capacity` events, without buffer payloads). `pd_trace_verify_file` and `pd_trace_replay_file` check causal ordering, buffer lifecycle transitions, and the SplitMix64 `state_hash` chain across those records rather than replaying payload bytes. Caller-facing `pd_log_event` / `arena.log_event` restricts operations to `BUF_CONSUME`, `CUSTOM`, and `CHECKPOINT` (forged `ARENA_INIT`, `BUF_ALLOC`, `BUF_PUBLISH`, or `BUF_RELEASE` events are rejected with `PD_ERR_INVALID`):
 
 ```python
 from polydet import verify_trace_file, replay_trace_file
@@ -168,13 +174,13 @@ raise "mismatch" unless replay.ok? && replay.final_state_hash == report.final_st
 | Code | Name | Meaning |
 | :--- | :--- | :--- |
 | `0` | `PD_OK` | Operation succeeded |
-| `-1` | `PD_ERR_INVALID` | Invalid argument, alignment, or ring capacity (must be power of 2 >= 64) |
+| `-1` | `PD_ERR_INVALID` | Invalid argument, alignment, ring capacity (power of 2 >= 64), or disallowed `pd_log_event` op |
 | `-2` | `PD_ERR_NOMEM` | Insufficient heap capacity, actor slots, or descriptor slots |
 | `-3` | `PD_ERR_NOENT` | Arena, slot, or sequence number not found |
 | `-4` | `PD_ERR_EXISTS` | Arena or conflicting actor registration already exists |
 | `-5` | `PD_ERR_BUSY` | Resource busy |
 | `-6` | `PD_ERR_EMPTY` | No unread events beyond `cursor_seq` |
-| `-7` | `PD_ERR_CORRUPT` | CRC32C payload mismatch, tampered `.pdtr` trace, or corrupted header |
+| `-7` | `PD_ERR_CORRUPT` | CRC32C payload mismatch, tampered `.pdtr` trace, corrupted header, or corrupted heap on `EOWNERDEAD` |
 | `-8` | `PD_ERR_CAUSAL` | Invalid `prev_causal_seq`, non-monotonic Lamport clock, or invalid lifecycle transition |
 | `-9` | `PD_ERR_STALE_GEN` | Buffer slot was freed/reallocated (`expected_gen != actual_gen`) |
 | `-10` | `PD_ERR_IO` | Filesystem or lock I/O error |
@@ -187,41 +193,27 @@ raise "mismatch" unless replay.ok? && replay.final_state_hash == report.final_st
 
 ---
 
-## Bounded RAM Testing Sandbox
-
-[`integration/sandbox_guard.py`](integration/sandbox_guard.py) provides an optional RAM reservation and budget guard in `/dev/shm/polydet_1gb_test_sandbox/` capped at `1024 MiB` (`1 GiB`) combined:
-
-```bash
-# Reserve 512 MiB in /dev/shm during testing (with descriptive lock/notice files)
-python3 integration/sandbox_guard.py hold --mib 512 --seconds 600 &
-
-# Check active reservation / shm usage
-python3 integration/sandbox_guard.py status
-
-# Release RAM reservation cleanly
-python3 integration/sandbox_guard.py release
-```
-
----
-
 ## Verified Test & Benchmark Results
 
-All suites passed together inside the bounded `1 GiB` RAM sandbox (peak observed combined footprint: `594.56 MiB` = `528.00 MiB` shm + `66.55 MiB` RSS):
+All suites passed on Linux `x86_64` (runtime-dispatched SSE4.2 hardware CRC32C with portable slicing-by-8 C11 fallback):
 
-* **C11 Core (`make test` & `make test-asan`):** `9/9` test groups passed (CRC32C & PRNG, arena lifecycle, heap coalescing & strides, refcounting & ABA generation errors, `fork()` IPC + `EOWNERDEAD` robust mutex recovery, bit-flip corruption detection, ring wraparound overflow, `.pdtr` trace tampering & deterministic replay, and 4-thread concurrent stress), zero ASan/UBSan/leak errors.
-* **Python (`python/tests/test_polydet.py`):** `11/11` `unittest` cases passed.
-* **Ruby (`ruby/test/test_polydet.rb` + `ruby/sig/polydet.rbs`):** `10 runs, 149 assertions, 0 failures, 0 errors, 0 skips` under `ruby -w`, plus clean `rbs parse` and `rbs validate`.
-* **Cross-Runtime Integration (`integration/test_cross_runtime.py`):** `4/4` tests passed (Python → Ruby → Python zero-copy `(64, 64)` `float64` tensor pipeline, 100-round concurrent Python ↔ Ruby ping-pong, cross-runtime CRC/ABA/causal fault detection, and `< 1 GiB` RAM budget compliance).
+* **C11 Core (`make test` & `make test-asan`):** `10/10` test groups passed (`crc32c & prng`, `arena lifecycle & name resolution`, `heap coalescing & C-contiguous strides`, `refcounting & stale generation ABA`, `multi-process fork() IPC & robust mutex`, `CRC32C bit-flip corruption detection`, `ring wraparound & overflow`, `deterministic replay & trace tampering detection`, `edge cases & multi-thread contention`, and `hardened validation, release atomicity & EOWNERDEAD check`), zero ASan/UBSan/leak errors.
+* **Python (`python/tests/test_polydet.py`):** `18/18` `unittest` cases passed.
+* **Ruby (`ruby/test/test_polydet.rb` + `ruby/sig/polydet.rbs`):** `14 runs, 192 assertions, 0 failures, 0 errors, 0 skips` under `ruby -w`, plus clean `rbs3.0` parse and validate.
+* **Cross-Runtime Integration (`integration/test_cross_runtime.py`):** `4/4` tests passed (Python → Ruby → Python zero-copy `(64, 64)` `float64` tensor pipeline, 100-round concurrent Python ↔ Ruby ping-pong, cross-runtime CRC/ABA/causal/`ev.reserved`/forged `BUF_RELEASE` fault detection, and `< 128 MiB` cross-process memory footprint check — observed `83.14 MiB` combined = `16.00 MiB` shm + `67.14 MiB` RSS).
 
 ### Benchmark (`integration/benchmark.py`)
 
-| Workload | Iterations | Mean (us) | P50 (us) | P95 (us) | Ops/s | Throughput |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `4 KiB` intra-arena cycle | 400 | 298.45 | 297.51 | 307.78 | 3350.7 | 13.09 MiB/s |
-| `64 KiB` intra-arena cycle | 200 | 561.81 | 561.28 | 570.22 | 1780.0 | 111.25 MiB/s |
-| `1 MiB` intra-arena cycle | 60 | 4798.31 | 4791.10 | 4828.03 | 208.4 | 208.41 MiB/s |
-| `16 MiB` intra-arena cycle | 12 | 73444.76 | 72804.93 | 76363.84 | 13.6 | 217.85 MiB/s |
-| `Py -> Rb 1 MiB f64` cross-process | 20 | 6198.52 | 6264.88 | 6614.15 | 161.3 | 161.33 MiB/s |
+Measured on `x86_64` with `/dev/shm` temporary arenas (`24.00 MiB` shm + `38.84 MiB` RSS = `62.84 MiB` peak Python+Ruby footprint):
+
+| Workload | Iterations | Mean (us) | P50 (us) | P95 (us) | P99 (us) | Ops/s | Throughput |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `4 KiB` intra-arena cycle | 400 | 537.26 | 519.38 | 605.06 | 860.03 | 1861.3 | 7.27 MiB/s |
+| `64 KiB` intra-arena cycle | 200 | 576.38 | 539.04 | 683.60 | 1404.50 | 1735.0 | 108.44 MiB/s |
+| `1 MiB` intra-arena cycle | 60 | 803.89 | 787.10 | 864.98 | 954.10 | 1244.0 | 1243.96 MiB/s |
+| `16 MiB` intra-arena cycle | 12 | 6862.92 | 6382.74 | 9276.63 | 10239.57 | 145.7 | 2331.37 MiB/s |
+| `Py->Rb 1MiB ptr` (`Fiddle::Pointer`) | 20 | 1441.66 | 1126.57 | 2206.29 | 2291.08 | 693.6 | 693.65 MiB/s |
+| `Py->Rb 1MiB f64[]` (`read_float64_array`) | 20 | 2603.60 | 2539.97 | 3660.61 | 4408.36 | 384.1 | 384.08 MiB/s |
 
 ---
 
@@ -235,7 +227,7 @@ polydet/
 │   ├── polydet_internal.h        # Internal structs, robust mutex, SplitMix64 state hash
 │   ├── arena.c                   # Arena lifecycle & 64B coalescing allocator
 │   ├── ring.c                    # Causal event ring & live CRC verification
-│   ├── replay.c                  # Castagnoli CRC32C, .pdtr export, verify & replay
+│   ├── replay.c                  # Runtime-dispatched CRC32C (SSE4.2 / slicing-by-8), .pdtr export, verify & replay
 │   └── tests/test_c_core.c       # C11 + ASan/UBSan test suite
 ├── python/
 │   ├── pyproject.toml
@@ -246,12 +238,10 @@ polydet/
 │   ├── sig/polydet.rbs           # RBS type signatures
 │   └── test/test_polydet.rb
 ├── integration/
-│   ├── sandbox_guard.py          # Bounded <= 1 GiB /dev/shm test reservation manager
 │   ├── test_cross_runtime.py     # Python <-> Ruby zero-copy & fault-injection suite
 │   └── benchmark.py              # Throughput & cross-process handoff benchmark
 ├── Makefile
-├── LICENSE                       # MIT License
-└── SANDBOX_RESERVATION.md
+└── LICENSE                       # MIT License
 ```
 
 ---

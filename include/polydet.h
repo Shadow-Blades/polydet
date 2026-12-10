@@ -7,6 +7,14 @@
 extern "C" {
 #endif
 
+#ifndef PD_API
+#  if defined(__GNUC__) && __GNUC__ >= 4
+#    define PD_API __attribute__((visibility("default")))
+#  else
+#    define PD_API
+#  endif
+#endif
+
 #define PD_MAGIC            0x50444554u /* "PDET" */
 #define PD_TRACE_MAGIC      0x50445452u /* "PDTR" */
 #define PD_ABI_VERSION      1u
@@ -124,22 +132,22 @@ typedef struct pd_verify_report {
 typedef struct pd_arena pd_arena_t;
 
 /* Lifecycle */
-pd_arena_t* pd_arena_create(
+PD_API pd_arena_t* pd_arena_create(
     const char* name,
     uint64_t arena_bytes,
     uint32_t ring_capacity,
     uint64_t seed,
     int32_t* out_err
 );
-pd_arena_t* pd_arena_open(const char* name, int32_t* out_err);
-void        pd_arena_close(pd_arena_t* arena);
-int32_t     pd_arena_unlink(const char* name);
-int32_t     pd_arena_register_actor(pd_arena_t* arena, uint32_t actor_id, uint32_t runtime);
-int32_t     pd_arena_stats(pd_arena_t* arena, pd_arena_stats_t* out_stats);
-int32_t     pd_arena_verify_heap(pd_arena_t* arena);
+PD_API pd_arena_t* pd_arena_open(const char* name, int32_t* out_err);
+PD_API void        pd_arena_close(pd_arena_t* arena);
+PD_API int32_t     pd_arena_unlink(const char* name);
+PD_API int32_t     pd_arena_register_actor(pd_arena_t* arena, uint32_t actor_id, uint32_t runtime);
+PD_API int32_t     pd_arena_stats(pd_arena_t* arena, pd_arena_stats_t* out_stats);
+PD_API int32_t     pd_arena_verify_heap(pd_arena_t* arena);
 
 /* Zero-copy buffer management */
-int32_t pd_buf_alloc(
+PD_API int32_t pd_buf_alloc(
     pd_arena_t* arena,
     uint32_t actor_id,
     uint32_t runtime,
@@ -151,15 +159,15 @@ int32_t pd_buf_alloc(
     uint32_t* out_slot_id,
     uint32_t* out_generation
 );
-void*   pd_buf_data_ptr(
+PD_API void*   pd_buf_data_ptr(
     pd_arena_t* arena,
     uint32_t slot_id,
     uint32_t expected_gen,
     uint64_t* out_size
 );
-int32_t pd_buf_info(pd_arena_t* arena, uint32_t slot_id, pd_buf_desc_t* out_desc);
-int32_t pd_buf_acquire(pd_arena_t* arena, uint32_t slot_id, uint32_t expected_gen);
-int32_t pd_buf_release(
+PD_API int32_t pd_buf_info(pd_arena_t* arena, uint32_t slot_id, pd_buf_desc_t* out_desc);
+PD_API int32_t pd_buf_acquire(pd_arena_t* arena, uint32_t slot_id, uint32_t expected_gen);
+PD_API int32_t pd_buf_release(
     pd_arena_t* arena,
     uint32_t actor_id,
     uint32_t runtime,
@@ -170,7 +178,7 @@ int32_t pd_buf_release(
 );
 
 /* Causal messaging & deterministic event log */
-int32_t pd_publish(
+PD_API int32_t pd_publish(
     pd_arena_t* arena,
     uint32_t actor_id,
     uint32_t runtime,
@@ -182,15 +190,15 @@ int32_t pd_publish(
     uint64_t* out_seq,
     uint64_t* out_lamport_ts
 );
-int32_t pd_consume_next(
+PD_API int32_t pd_consume_next(
     pd_arena_t* arena,
     uint32_t actor_id,
     uint32_t runtime,
     uint64_t* cursor_seq,
     pd_event_t* out_event
 );
-int32_t pd_verify_buf_crc(pd_arena_t* arena, uint32_t slot_id, uint32_t expected_gen, uint32_t expected_crc);
-int32_t pd_log_event(
+PD_API int32_t pd_verify_buf_crc(pd_arena_t* arena, uint32_t slot_id, uint32_t expected_gen, uint32_t expected_crc);
+PD_API int32_t pd_log_event(
     pd_arena_t* arena,
     uint32_t actor_id,
     uint32_t runtime,
@@ -203,22 +211,22 @@ int32_t pd_log_event(
     uint64_t* out_seq,
     uint64_t* out_lamport_ts
 );
-uint64_t pd_event_count(pd_arena_t* arena);
-int32_t  pd_read_event(pd_arena_t* arena, uint64_t seq, pd_event_t* out_event);
+PD_API uint64_t pd_event_count(pd_arena_t* arena);
+PD_API int32_t  pd_read_event(pd_arena_t* arena, uint64_t seq, pd_event_t* out_event);
 
 /* Trace export, deterministic replay, and utilities */
-int32_t     pd_trace_export(pd_arena_t* arena, const char* path);
-int32_t     pd_trace_verify_arena(pd_arena_t* arena, pd_verify_report_t* out_report);
-int32_t     pd_trace_verify_file(const char* path, pd_verify_report_t* out_report);
-int32_t     pd_trace_replay_file(
+PD_API int32_t     pd_trace_export(pd_arena_t* arena, const char* path);
+PD_API int32_t     pd_trace_verify_arena(pd_arena_t* arena, pd_verify_report_t* out_report);
+PD_API int32_t     pd_trace_verify_file(const char* path, pd_verify_report_t* out_report);
+PD_API int32_t     pd_trace_replay_file(
     const char* path,
     uint64_t* out_replayed_events,
     uint64_t* out_final_state_hash,
     pd_verify_report_t* out_report
 );
-uint32_t    pd_crc32c(const void* data, uint64_t len);
-uint64_t    pd_prng_next(uint64_t* state);
-const char* pd_strerror(int32_t err);
+PD_API uint32_t    pd_crc32c(const void* data, uint64_t len);
+PD_API uint64_t    pd_prng_next(uint64_t* state);
+PD_API const char* pd_strerror(int32_t err);
 
 #ifdef __cplusplus
 }

@@ -29,6 +29,7 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Topic :: Software Development :: Testing",
     "Topic :: System :: Distributed Computing",
+    "Typing :: Typed",
 ]
 dependencies = [
     "cffi>=1.15.0",
@@ -40,6 +41,12 @@ Homepage = "https://github.com/Shadow-Blades/polydet"
 Repository = "https://github.com/Shadow-Blades/polydet"
 Issues = "https://github.com/Shadow-Blades/polydet/issues"
 
+[tool.setuptools]
+include-package-data = true
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["polydet*"]
+
+[tool.setuptools.package-data]
+polydet = ["py.typed", "*.so"]

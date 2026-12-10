@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import math
 import os
+import threading
+import weakref
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -260,11 +263,78 @@ class ArenaStats:
         )
 
 
+_INT64_MAX = (1 << 63) - 1
+_UINT64_MAX = (1 << 64) - 1
+
+
 def crc32c(data: bytes | bytearray | memoryview | np.ndarray) -> int:
-    """Compute CRC32C checksum using libpolydet's hardware/software implementation."""
+    """Compute CRC32C checksum using libpolydet."""
     lib = get_lib()
     buf = ffi.from_buffer(data)
     return int(lib.pd_crc32c(buf, len(buf)))
+
+
+class _ArenaLease:
+    """Reference-counted ownership lease for a mapped pd_arena_t* pointer."""
+
+    def __init__(self, ptr: Any | None, close_fn: Callable[[Any], None]) -> None:
+        self._ptr: Any | None = ptr
+        self._close_fn = close_fn
+        self._closed_logical = ptr is None
+        self._live_views = 0
+        self._lock = threading.Lock()
+
+    @property
+    def is_closed(self) -> bool:
+        with self._lock:
+            return self._closed_logical or self._ptr is None
+
+    def ensure_open(self) -> Any:
+        with self._lock:
+            if self._closed_logical or self._ptr is None:
+                raise PolyDetError(Status.ERR_INVALID, "Arena is closed")
+            return self._ptr
+
+    def acquire_view(self) -> Any:
+        with self._lock:
+            if self._closed_logical or self._ptr is None:
+                raise PolyDetError(Status.ERR_INVALID, "Arena is closed")
+            self._live_views += 1
+            return self._ptr
+
+    def release_view(self) -> None:
+        ptr_to_close: Any | None = None
+        with self._lock:
+            if self._live_views > 0:
+                self._live_views -= 1
+            if self._closed_logical and self._live_views == 0 and self._ptr is not None:
+                ptr_to_close = self._ptr
+                self._ptr = None
+        if ptr_to_close is not None:
+            self._close_fn(ptr_to_close)
+
+    def close_logical(self) -> None:
+        ptr_to_close: Any | None = None
+        with self._lock:
+            if self._closed_logical:
+                return
+            self._closed_logical = True
+            if self._live_views == 0 and self._ptr is not None:
+                ptr_to_close = self._ptr
+                self._ptr = None
+        if ptr_to_close is not None:
+            self._close_fn(ptr_to_close)
+
+
+class _ArenaNDArray(np.ndarray):
+    """NumPy ndarray view that keeps the backing PolyDet arena lease alive."""
+
+    _arena_lease: _ArenaLease | None = None
+
+    def __array_finalize__(self, obj: Any) -> None:
+        if obj is None:
+            return
+        self._arena_lease = getattr(obj, "_arena_lease", None)
 
 
 class BufferHandle:
@@ -298,8 +368,9 @@ class BufferHandle:
             f"dtype={self.dtype!r}, shape={self.shape}, size={self.size})"
         )
 
-    def _resolve_ptr(self) -> tuple[Any, int]:
-        arena_ptr = self._arena._ensure_open()
+    def _resolve_ptr(self, arena_ptr: Any | None = None) -> tuple[Any, int]:
+        if arena_ptr is None:
+            arena_ptr = self._arena._ensure_open()
         lib = get_lib()
         c_size = ffi.new("uint64_t*")
         data_ptr = lib.pd_buf_data_ptr(arena_ptr, self.slot_id, self.generation, c_size)
@@ -332,40 +403,71 @@ class BufferHandle:
 
     def as_memoryview(self) -> memoryview:
         """Return a writable zero-copy 1-D byte memoryview directly over pd_buf_data_ptr."""
-        data_ptr, actual_size = self._resolve_ptr()
-        if actual_size == 0 and data_ptr == ffi.NULL:
-            return memoryview(bytearray(0))
-        cbuf = ffi.buffer(data_ptr, actual_size)
-        return memoryview(cbuf)
+        lease = self._arena._lease
+        arena_ptr = lease.acquire_view()
+        adopted = False
+        try:
+            data_ptr, actual_size = self._resolve_ptr(arena_ptr)
+            if actual_size == 0 and data_ptr == ffi.NULL:
+                return memoryview(bytearray(0))
+            cbuf = ffi.buffer(data_ptr, actual_size)
+            mv = memoryview(cbuf)
+            # Attach finalizer to cbuf so memoryview slices/frombuffer views also keep the mapping alive.
+            weakref.finalize(cbuf, lease.release_view)
+            adopted = True
+            return mv
+        finally:
+            if not adopted:
+                lease.release_view()
 
     def as_numpy(self) -> np.ndarray:
         """Return a writable zero-copy numpy.ndarray view directly over pd_buf_data_ptr."""
-        data_ptr, actual_size = self._resolve_ptr()
         dtype_enum = self.dtype if isinstance(self.dtype, DType) else DType(int(self.dtype))
         np_dt = dtype_enum.to_numpy()
+        lease = self._arena._lease
+        arena_ptr = lease.acquire_view()
+        adopted = False
+        try:
+            data_ptr, actual_size = self._resolve_ptr(arena_ptr)
+            if actual_size == 0 and data_ptr == ffi.NULL:
+                if self.ndim > 0:
+                    return np.empty(self.shape[: self.ndim], dtype=np_dt)
+                return np.empty((0,), dtype=np_dt)
 
-        if actual_size == 0 and data_ptr == ffi.NULL:
-            if self.ndim > 0:
-                return np.empty(self.shape[: self.ndim], dtype=np_dt)
-            return np.empty((0,), dtype=np_dt)
+            if self.ndim == 0 and dtype_enum not in (DType.BYTES, DType.UINT8):
+                if actual_size % np_dt.itemsize != 0:
+                    raise InvalidArgumentError(
+                        Status.ERR_INVALID,
+                        f"Buffer byte size {actual_size} is not a multiple of dtype {np_dt} itemsize ({np_dt.itemsize})",
+                    )
 
-        cbuf = ffi.buffer(data_ptr, actual_size)
-        if self.ndim == 0:
-            if dtype_enum in (DType.BYTES, DType.UINT8):
-                return np.frombuffer(cbuf, dtype=np.uint8)
-            if actual_size == np_dt.itemsize:
-                return np.ndarray((), dtype=np_dt, buffer=cbuf)
-            return np.frombuffer(cbuf, dtype=np_dt)
+            cbuf = ffi.buffer(data_ptr, actual_size)
+            if self.ndim == 0:
+                if dtype_enum in (DType.BYTES, DType.UINT8):
+                    arr = _ArenaNDArray((actual_size,), dtype=np.uint8, buffer=cbuf)
+                elif actual_size == np_dt.itemsize:
+                    arr = _ArenaNDArray((), dtype=np_dt, buffer=cbuf)
+                else:
+                    arr = _ArenaNDArray(
+                        (actual_size // np_dt.itemsize,), dtype=np_dt, buffer=cbuf
+                    )
+            else:
+                shape = self.shape[: self.ndim]
+                raw_strides = self.strides[: self.ndim]
+                arr = _ArenaNDArray(
+                    shape=shape,
+                    dtype=np_dt,
+                    buffer=cbuf,
+                    strides=raw_strides,
+                )
 
-        shape = self.shape[: self.ndim]
-        raw_strides = self.strides[: self.ndim]
-        use_strides = raw_strides if any(s != 0 for s in raw_strides) else None
-        return np.ndarray(
-            shape=shape,
-            dtype=np_dt,
-            buffer=cbuf,
-            strides=use_strides,
-        )
+            arr._arena_lease = lease
+            weakref.finalize(cbuf, lease.release_view)
+            adopted = True
+            return arr
+        finally:
+            if not adopted:
+                lease.release_view()
 
     def crc32c(self) -> int:
         """Compute CRC32C directly over the live shared-memory payload."""
@@ -421,7 +523,9 @@ class Arena:
     """Deterministic shared-memory PolyDet arena wrapper."""
 
     def __init__(self, ptr: Any, name: str | os.PathLike[str] | None = None) -> None:
-        self._ptr = ptr
+        valid = ptr is not None and ptr != ffi.NULL
+        close_fn = get_lib().pd_arena_close if valid else (lambda _p: None)
+        self._lease = _ArenaLease(ptr if valid else None, close_fn)
         self.name = os.fspath(name) if name is not None else None
 
     @classmethod
@@ -469,19 +573,14 @@ class Arena:
 
     @property
     def is_closed(self) -> bool:
-        return self._ptr is None or self._ptr == ffi.NULL
+        return self._lease.is_closed
 
     def _ensure_open(self) -> Any:
-        if self._ptr is None or self._ptr == ffi.NULL:
-            raise PolyDetError(Status.ERR_INVALID, "Arena is closed")
-        return self._ptr
+        return self._lease.ensure_open()
 
     def close(self) -> None:
-        """Unmap and close this arena handle (idempotent)."""
-        if self._ptr is not None and self._ptr != ffi.NULL:
-            ptr = self._ptr
-            self._ptr = ffi.NULL
-            get_lib().pd_arena_close(ptr)
+        """Unmap and close this arena handle once all live views are released (idempotent)."""
+        self._lease.close_logical()
 
     def __enter__(self) -> Arena:
         self._ensure_open()
@@ -492,7 +591,9 @@ class Arena:
 
     def __del__(self) -> None:
         try:
-            self.close()
+            lease = getattr(self, "_lease", None)
+            if lease is not None:
+                lease.close_logical()
         except Exception:
             pass
 
@@ -520,6 +621,11 @@ class Arena:
         size_int = int(size)
         if size_int < 0:
             raise InvalidArgumentError(Status.ERR_INVALID, "Buffer size must be non-negative")
+        if size_int > _UINT64_MAX:
+            raise InvalidArgumentError(
+                Status.ERR_INVALID,
+                f"Buffer size {size_int} exceeds uint64_t range",
+            )
 
         dtype_enum = DType(int(dtype))
         itemsize = dtype_enum.itemsize
@@ -529,6 +635,11 @@ class Arena:
         if itemsize == 1 or (size_int % itemsize == 0):
             ndim = 1
             count = size_int // itemsize
+            if count > _INT64_MAX:
+                raise InvalidArgumentError(
+                    Status.ERR_INVALID,
+                    f"Buffer element count {count} exceeds int64_t range",
+                )
             c_shape[0] = count
             c_strides[0] = itemsize
             shape_tuple: tuple[int, ...] = (count,)
@@ -581,7 +692,7 @@ class Arena:
         ptr = self._ensure_open()
         lib = get_lib()
 
-        if isinstance(shape, int):
+        if isinstance(shape, (int, np.integer)):
             shape_tuple = (int(shape),)
         else:
             shape_tuple = tuple(int(d) for d in shape)
@@ -597,16 +708,36 @@ class Arena:
                 Status.ERR_INVALID,
                 f"Array shape dimensions must be non-negative: {shape_tuple}",
             )
+        if any(d > _INT64_MAX for d in shape_tuple):
+            raise InvalidArgumentError(
+                Status.ERR_INVALID,
+                f"Array shape dimensions exceed int64_t range: {shape_tuple}",
+            )
 
         pd_dtype = DType.from_numpy(dtype)
         itemsize = pd_dtype.itemsize
         num_elems = math.prod(shape_tuple) if ndim > 0 else 1
         total_bytes = num_elems * itemsize
+        if total_bytes <= 0:
+            raise InvalidArgumentError(
+                Status.ERR_INVALID,
+                f"Array shape must have non-zero element count (total_bytes > 0): {shape_tuple}",
+            )
+        if total_bytes > _UINT64_MAX:
+            raise InvalidArgumentError(
+                Status.ERR_INVALID,
+                f"Array total_bytes={total_bytes} exceeds uint64_t range",
+            )
 
         if ndim > 0:
             strides_list = [0] * ndim
             acc = itemsize
             for i in range(ndim - 1, -1, -1):
+                if acc > _INT64_MAX:
+                    raise InvalidArgumentError(
+                        Status.ERR_INVALID,
+                        f"Array stride at axis {i} ({acc}) exceeds int64_t range",
+                    )
                 strides_list[i] = acc
                 acc *= shape_tuple[i]
             strides_tuple = tuple(strides_list)
@@ -792,7 +923,7 @@ class Arena:
         self,
         actor_id: int,
         op: Op | int,
-        slot_id: int = 0,
+        slot_id: int | None = None,
         generation: int = 0,
         prev_causal_seq: int = 0,
         tag: str = "",
@@ -802,6 +933,16 @@ class Arena:
     ) -> tuple[int, int]:
         """Append a custom or checkpoint event to the deterministic log."""
         ptr = self._ensure_open()
+        gen_int = int(generation)
+        if slot_id is None:
+            if gen_int != 0:
+                raise InvalidArgumentError(
+                    Status.ERR_INVALID,
+                    "slot_id must be specified when generation is non-zero",
+                )
+            slot_val = 0xFFFFFFFF
+        else:
+            slot_val = int(slot_id)
         c_tag = _encode_cstr(tag) if tag else b""
         c_meta = _encode_meta(meta)
         out_seq = ffi.new("uint64_t*")
@@ -811,8 +952,8 @@ class Arena:
             int(actor_id),
             int(runtime),
             int(op),
-            int(slot_id),
-            int(generation),
+            slot_val,
+            gen_int,
             int(prev_causal_seq),
             c_tag,
             c_meta,
@@ -851,7 +992,7 @@ class Arena:
         return True
 
     def export_trace(self, path: str | os.PathLike[str]) -> None:
-        """Export deterministic trace log and payloads to a .pdtr file."""
+        """Export deterministic causal event log to a .pdtr file."""
         ptr = self._ensure_open()
         rc = get_lib().pd_trace_export(ptr, _encode_cstr(path))
         check_status(rc, f"pd_trace_export({path!r})")

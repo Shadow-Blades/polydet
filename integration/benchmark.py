@@ -6,8 +6,8 @@ from __future__ import annotations
 import os
 import statistics
 import subprocess
+import tempfile
 import time
-import uuid
 from pathlib import Path
 
 import numpy as np
@@ -15,17 +15,22 @@ import numpy as np
 from polydet import Arena, DType, Op, Runtime
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SANDBOX_DIR = Path("/dev/shm/polydet_1gb_test_sandbox")
-PROTECTED_SANDBOX_FILES = frozenset(
-    {
-        "hostage_arena.bin",
-        "active_reservation.lock",
-        "README_RESERVED_BY_AI.txt",
-    }
-)
-
-# Arena size stays <= 32 MiB to respect the <= 1024 MiB combined sandbox budget
 BENCH_ARENA_BYTES = 24 * 1024 * 1024
+
+
+def create_temp_dir(prefix: str = "polydet_bench_") -> tempfile.TemporaryDirectory[str]:
+    """Create a TemporaryDirectory in /dev/shm when writable, else the default tempdir."""
+    shm = Path("/dev/shm")
+    base = str(shm) if shm.is_dir() and os.access(shm, os.W_OK | os.X_OK) else None
+    return tempfile.TemporaryDirectory(prefix=prefix, dir=base)
+
+
+def dir_size_mib(directory: Path) -> float:
+    """Return total size in MiB of regular files under directory."""
+    if not directory.exists():
+        return 0.0
+    total = sum(p.stat().st_size for p in directory.rglob("*") if p.is_file())
+    return total / (1024.0 * 1024.0)
 
 
 def percentile(sorted_values: list[float], pct: float) -> float:
@@ -55,7 +60,7 @@ def format_stats_row(
     ops_per_s = len(latencies_ns) / total_s if total_s > 0 else 0.0
     mib_per_s = (len(latencies_ns) * payload_bytes / (1024.0 * 1024.0)) / total_s if total_s > 0 else 0.0
     return (
-        f"{label:<16} | {len(latencies_ns):>5} | "
+        f"{label:<18} | {len(latencies_ns):>5} | "
         f"{mean_us:>10.2f} | {p50_us:>10.2f} | {p95_us:>10.2f} | {p99_us:>10.2f} | "
         f"{ops_per_s:>9.1f} | {mib_per_s:>10.2f}"
     )
@@ -139,10 +144,15 @@ def process_tree_rss_mib(root_pid: int) -> float:
 
 def benchmark_python_ruby_1mb_handoff(
     arena_path: Path,
+    work_dir: Path,
+    mode: str,
     warmup: int = 3,
     iters: int = 20,
 ) -> tuple[list[int], float, float]:
     """Measure cross-process Python -> Ruby handoff latency on a 1 MiB float64 tensor."""
+    if mode not in ("ptr", "f64_array"):
+        raise ValueError(f"Unsupported handoff mode: {mode!r}")
+
     tensor_bytes = 1024 * 1024
     elem_count = tensor_bytes // 8  # 131,072 float64 elements
     total_rounds = warmup + iters
@@ -163,6 +173,7 @@ require "polydet"
 
 arena_path = ARGV[0]
 total_rounds = Integer(ARGV[1])
+mode = ARGV[2]
 
 PolyDet::Arena.open(arena_path) do |arena|
   cursor = 0
@@ -181,8 +192,20 @@ PolyDet::Arena.open(arena_path) do |arena|
 
     buf = arena.acquire(ev.slot_id, ev.generation)
     arena.verify_crc(ev.slot_id, ev.generation, ev.payload_crc32c)
-    vals = buf.read_float64_array
-    raise "unexpected len #{vals.length}" unless vals.length == 131072
+
+    if mode == "ptr"
+      ptr = buf.pointer
+      byte_size = buf.size
+      raise "unexpected size #{byte_size}" unless byte_size == 1048576
+      head = ptr[0, 8].unpack1("d")
+      tail = ptr[byte_size - 8, 8].unpack1("d")
+      raise "unexpected endpoints #{head}, #{tail}" unless head == 0.0 && tail == 100.0
+    elsif mode == "f64_array"
+      vals = buf.read_float64_array
+      raise "unexpected len #{vals.length}" unless vals.length == 131072
+    else
+      raise "unknown mode #{mode}"
+    end
 
     ack = arena.log_event(
       actor_id: 2,
@@ -201,7 +224,7 @@ end
         env = os.environ.copy()
         env.setdefault("POLYDET_LIB", str(REPO_ROOT / "build" / "libpolydet.so"))
         proc = subprocess.Popen(
-            ["ruby", "-Iruby/lib", "-e", ruby_worker, str(arena_path), str(total_rounds)],
+            ["ruby", "-Iruby/lib", "-e", ruby_worker, str(arena_path), str(total_rounds), mode],
             cwd=str(REPO_ROOT),
             env=env,
             text=True,
@@ -250,7 +273,7 @@ end
             if r >= warmup:
                 latencies_ns.append(t1 - t0)
 
-        peak_shm_mib = sandbox_shm_mib()
+        peak_shm_mib = dir_size_mib(work_dir)
         peak_rss_mib = process_tree_rss_mib(os.getpid())
 
         stdout, stderr = proc.communicate(timeout=15)
@@ -270,25 +293,13 @@ end
                 proc.kill()
                 proc.wait(timeout=5)
         arena.close()
-        if arena_path.name not in PROTECTED_SANDBOX_FILES:
-            try:
-                Arena.unlink(str(arena_path))
-            except Exception:
-                arena_path.unlink(missing_ok=True)
-
-
-def sandbox_shm_mib() -> float:
-    if not SANDBOX_DIR.exists():
-        return 0.0
-    total = sum(p.stat().st_size for p in SANDBOX_DIR.rglob("*") if p.is_file())
-    return total / (1024.0 * 1024.0)
+        try:
+            Arena.unlink(str(arena_path))
+        except Exception:
+            arena_path.unlink(missing_ok=True)
 
 
 def main() -> int:
-    SANDBOX_DIR.mkdir(parents=True, exist_ok=True)
-    bench_arena_path = SANDBOX_DIR / f"polydet_bench_{os.getpid()}_{uuid.uuid4().hex[:8]}.pd"
-    handoff_arena_path = SANDBOX_DIR / f"polydet_handoff_{os.getpid()}_{uuid.uuid4().hex[:8]}.pd"
-
     configs = [
         ("4 KiB", 4 * 1024, 20, 400),
         ("64 KiB", 64 * 1024, 10, 200),
@@ -296,47 +307,58 @@ def main() -> int:
         ("16 MiB", 16 * 1024 * 1024, 2, 12),
     ]
 
-    print("PolyDet Zero-Copy Benchmark (Arena in /dev/shm/polydet_1gb_test_sandbox)")
-    print(f"Sandbox shm before run: {sandbox_shm_mib():.2f} MiB")
-    print("-" * 104)
-    print(
-        f"{'Workload':<16} | {'Iters':>5} | {'Mean (us)':>10} | {'P50 (us)':>10} | "
-        f"{'P95 (us)':>10} | {'P99 (us)':>10} | {'Ops/s':>9} | {'MiB/s':>10}"
-    )
-    print("-" * 104)
+    with create_temp_dir("polydet_bench_") as tmp_dir:
+        work_dir = Path(tmp_dir)
+        bench_arena_path = work_dir / "bench.pd"
+        handoff_ptr_path = work_dir / "handoff_ptr.pd"
+        handoff_arr_path = work_dir / "handoff_f64_array.pd"
 
-    arena = Arena.create(
-        str(bench_arena_path),
-        BENCH_ARENA_BYTES,
-        ring_capacity=1024,
-        seed=0x20261210,
-    )
-    try:
-        arena.register_actor(1, Runtime.PYTHON)
-        arena.register_actor(2, Runtime.PYTHON)
+        print(f"PolyDet Zero-Copy Benchmark (Temp arena dir: {work_dir})")
+        print("-" * 106)
+        print(
+            f"{'Workload':<18} | {'Iters':>5} | {'Mean (us)':>10} | {'P50 (us)':>10} | "
+            f"{'P95 (us)':>10} | {'P99 (us)':>10} | {'Ops/s':>9} | {'MiB/s':>10}"
+        )
+        print("-" * 106)
 
-        for label, size_bytes, warmup, iters in configs:
-            lats = benchmark_single_runtime_pipeline(arena, size_bytes, warmup, iters)
-            print(format_stats_row(label, size_bytes, lats))
-    finally:
-        arena.close()
-        if bench_arena_path.name not in PROTECTED_SANDBOX_FILES:
+        arena = Arena.create(
+            str(bench_arena_path),
+            BENCH_ARENA_BYTES,
+            ring_capacity=1024,
+            seed=0x20261210,
+        )
+        try:
+            arena.register_actor(1, Runtime.PYTHON)
+            arena.register_actor(2, Runtime.PYTHON)
+
+            for label, size_bytes, warmup, iters in configs:
+                lats = benchmark_single_runtime_pipeline(arena, size_bytes, warmup, iters)
+                print(format_stats_row(label, size_bytes, lats))
+        finally:
+            arena.close()
             try:
                 Arena.unlink(str(bench_arena_path))
             except Exception:
                 bench_arena_path.unlink(missing_ok=True)
 
-    handoff_lats, peak_shm_mib, peak_rss_mib = benchmark_python_ruby_1mb_handoff(
-        handoff_arena_path, warmup=3, iters=20
-    )
-    print("-" * 104)
-    print(format_stats_row("Py->Rb 1MiB f64", 1024 * 1024, handoff_lats))
-    print("-" * 104)
-    print(
-        f"Peak Py+Rb combined budget: shm={peak_shm_mib:.2f} MiB + "
-        f"rss={peak_rss_mib:.2f} MiB = {peak_shm_mib + peak_rss_mib:.2f} MiB (limit <= 1024.00 MiB)"
-    )
-    print(f"Sandbox shm after cleanup: {sandbox_shm_mib():.2f} MiB")
+        ptr_lats, ptr_shm_mib, ptr_rss_mib = benchmark_python_ruby_1mb_handoff(
+            handoff_ptr_path, work_dir, mode="ptr", warmup=3, iters=20
+        )
+        arr_lats, arr_shm_mib, arr_rss_mib = benchmark_python_ruby_1mb_handoff(
+            handoff_arr_path, work_dir, mode="f64_array", warmup=3, iters=20
+        )
+
+        print("-" * 106)
+        print(format_stats_row("Py->Rb 1MiB ptr", 1024 * 1024, ptr_lats))
+        print(format_stats_row("Py->Rb 1MiB f64[]", 1024 * 1024, arr_lats))
+        print("-" * 106)
+        peak_shm_mib = max(ptr_shm_mib, arr_shm_mib)
+        peak_rss_mib = max(ptr_rss_mib, arr_rss_mib)
+        print(
+            f"Peak Py+Rb footprint: shm={peak_shm_mib:.2f} MiB + "
+            f"rss={peak_rss_mib:.2f} MiB = {peak_shm_mib + peak_rss_mib:.2f} MiB"
+        )
+        print(f"Temp dir size after cleanup: {dir_size_mib(work_dir):.2f} MiB")
     return 0
 
 
